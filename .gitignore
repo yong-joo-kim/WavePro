@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# 개인 설정·API 키
+*config.local.json
+
+# 시험·현장 음성 데이터는 저장소에 올리지 않는다
+data/
+tests/_out/
+
+# 참고 자료(용량 큼)
+docs/reference/ui-guideline/*.pdf
+
+# 참고 화면(GoldWave 캡처, PC 경로·내부 IP 포함)은 이 PC에만 보관
+docs/reference/ui-screens/
+
+# 대화 기록(내부 서버 주소·경로 포함)은 이 PC에만 보관
+docs/대화기록/
+
+# 참고 사진(다른 제품 화면·개인 이름 포함)은 이 PC에만 보관
+docs/reference/ui-screens-2/
+
+# 참고 화면(대화 병합 참고 캡처)은 이 PC에만 보관
+docs/reference/ui-screens-3/

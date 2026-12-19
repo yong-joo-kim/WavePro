@@ -28,6 +28,7 @@ QT_QPA_PLATFORM=offscreen .venv/Scripts/python -m pytest -q      # 전체 시험
 `harness/README.md`(단계 P0~P7, 게이트), `harness/state.json`(현재 단계), 에이전트 정의 `.claude/agents/*.md`. 사용자 승인 게이트(P0·P1·P2·P7)는 대화창 승인만 유효하다. 문서: `docs/01_pm` 계획, `docs/02_requirements` 요구(FR/NFR), `docs/03_design` 화면설계서·시안(KRDS 가이드라인 기준), `docs/04_test` 검증·시험 결과.
 
 ## 주의
+- 항상 한글로 답한다. 작업 중 진행 안내·중간 보고·질문·요약을 포함해 사용자에게 보이는 모든 글은 한국어로 쓴다(코드·명령·파일 이름은 그대로).
 - WavePro는 다른 제품과 완전히 분리된 독립 제품이다. 다른 프로그램의 파일·설정을 읽거나 화면·문서에 다른 제품 이름을 쓰지 않는다. 사내 서버 주소·API 키는 저장소에 넣지 않는다(PC별 config.local.json).
 - `config.local.json`, `data/`, 가이드라인 PDF는 저장소에 넣지 않는다(.gitignore).
 - 사용자가 확정한 폴더·파일 이름 문구(저장 폴더 창: "원본 음성인식 Text", "사용자 분할 음성 Wav", "사용자 분할 음성인식 Text", "자동 분할 음성 Wav", "자동 분할 음성인식 Text", "코덱 변환 Wav", "코덱 변환 Text" / 기본 폴더 `full-stt`, `manual-part-wav`, `manual-part-stt`, `auto-part-wav`, `auto-part-stt`, `codec-wav`, `codec-stt`)는 바꾸지 않는다.

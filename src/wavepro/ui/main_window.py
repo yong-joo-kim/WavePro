@@ -19,11 +19,11 @@ from wavepro.audio import autosplit, convert, denoise, merge, segment, transcode
 from wavepro.audio.autosplit import Seg
 from wavepro.paths import Folders
 from wavepro.stt import client
-from wavepro.ui import convert_window, merge_window
+from wavepro.ui import convert_window, diar_window, merge_window
 from wavepro.ui.dialogs import FolderDialog, HelpDialog, SettingsDialog, pick_folder
 from wavepro.ui.player import Player
 from wavepro.ui.segments import SegmentTable, fmt_t
-from wavepro.ui.theme import C
+from wavepro.ui.theme import C, ElideLabel
 from wavepro.ui.waveform import OverviewBar, WaveformView
 from wavepro.ui.workers import SttWorker, TaskWorker
 
@@ -58,18 +58,6 @@ class TimeEdit(QLineEdit):
 PACING_NAMES = ["사용", "사용 안 함"]
 PACING_TIP = ("서버로 음성을 실제 재생 속도에 맞춰 보낼지 정합니다.\n사용: 녹취 길이만큼 걸립니다.\n"
               "사용 안 함: 훨씬 빠릅니다. 실시간 입력만 받는 서버에서는 인식이 실패할 수 있습니다.")
-
-
-class ElideLabel(QLabel):
-    """칸이 좁으면 끝을 …로 줄여 그린다. text()는 전체 글을 그대로 돌려준다 (D-06)."""
-
-    def paintEvent(self, _):
-        p = QPainter(self)
-        r = self.contentsRect()  # 스타일시트 여백(padding)은 이미 빠져 있다
-        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, r.width()))
-        p.setPen(self.palette().windowText().color())
-        p.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
-        p.end()
 
 
 class FileCombo(QComboBox):
@@ -131,6 +119,8 @@ class MainWindow(QMainWindow):
         self.merge_done = set()  # 병합 완료한 키(소문자)
         self.merge_dlg = None   # 대화 병합 창 (처음 열 때 만든다)
         self.convert_dlg = None  # 음성 변환 창 (처음 열 때 만든다, FR-49)
+        self.diar_dlg = None  # 화자 분리 창 (처음 열 때 만든다)
+        self.diar_transcribe = None  # 화자 분리 음성인식 함수 (None이면 실제 서버, 시험에서 가짜 주입)
         self.cur = -1
         self.audio = None
         self.profile = None
@@ -271,6 +261,7 @@ class MainWindow(QMainWindow):
         self.act_auto = self._act(mb, "자동분할생성(&A)", self.open_auto, "F6")  # 누르면 바로 창이 열린다
         self.act_merge = self._act(mb, "대화병합(&M)", self.open_merge, "F7")  # [자동분할생성] 바로 오른쪽 (FR-31)
         self.act_convert = self._act(mb, "음성 변환(&C)", self.open_convert, "F8")  # mp3·m4a → 8kHz·16bit·모노 .wav (FR-49)
+        self.act_diar = self._act(mb, "화자 분리(&D)", self.open_diar, "F9")  # 실행 메뉴 맨 뒤 (2026-12-18 사용자 결정)
         m = mb.addMenu("설정(&O)")
         self._act(m, "음성인식 서버 설정…", self.open_settings)  # 저장 폴더 설정은 파일 메뉴에만 둔다
         m = mb.addMenu("도움말(&H)")
@@ -1265,7 +1256,7 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         dlg = SettingsDialog(self.cfg, self)
         if dlg.exec():
-            self.cfg.update(dlg.values())
+            self.cfg.update(config.masked(dlg.values()))  # 새 키도 화면에 찍힐 때 가린다
             self._save_cfg()
             self._load_stt_label()
             self._refresh_src_badge()  # 설정 전에 붙은 "✕ 서버 미설정" 배지를 현재 상태로 바꾼다
@@ -1301,7 +1292,7 @@ class MainWindow(QMainWindow):
         self._src_full = not selection_only
         self._src_offset = self.wave.sel[0] if selection_only else 0.0  # 선택 구간 인식의 단어 시간은 구간 시작 기준
         self._src_req_range = tuple(self.wave.sel) if selection_only else None
-        stt = dict(got[0])
+        stt = config.masked(got[0])
         stt["result"] = dict(stt.get("result") or {}, word_alignment=True)  # 단어별 시간 → 선택 구간 문장 가져오기
         self.src_worker = self._start_stt(convert.to_stt_pcm(x, self.audio.rate), (stt, got[1]), "src")
         self._recog_text("인식 중지")
@@ -1886,6 +1877,20 @@ class MainWindow(QMainWindow):
         if self.convert_dlg is None:
             self.convert_dlg = convert_window.ConvertWindow(self, decode=self.media_decode)
         self.convert_dlg.open_for(folder)
+
+    # ================= 화자 분리 (v0.2.0) =================
+    def open_diar(self):
+        """[화자 분리](F9): 원본 음성 폴더의 wav·mp3·m4a를 화자별로 나누는 창을 연다."""
+        if self.auto_mode or any(d is not None and d.isVisible() for d in (self.merge_dlg, self.convert_dlg, self.diar_dlg)):
+            return
+        if self.src_worker is not None:
+            self.message("원본 음성인식이 끝난 뒤(또는 [인식 중지] 뒤) 화자 분리 창을 여세요.", error=True)
+            return
+        self.player.stop()
+        folder = self.folders.src if self.folders.src.strip() and Path(self.folders.src).is_dir() else ""
+        if self.diar_dlg is None:
+            self.diar_dlg = diar_window.DiarWindow(self, decode=self.media_decode, transcribe=self.diar_transcribe)
+        self.diar_dlg.open_for(folder)
 
     def sources_converted(self, folder, written):
         """변환 창이 .wav를 새로 쓰면 부른다(folder = 저장 위치, 코덱 변환 Wav 폴더).

@@ -9,6 +9,8 @@
 - 병합 음성인식 Text:        {키}.merge.stt.txt·.merge.stt.json (미지정 시 원본\\merge-stt) — 대화 병합 (FR-39)
 - 코덱 변환 Wav:             {mp3·m4a 이름}.wav    (미지정 시 원본\\codec-wav) — 음성 변환 (FR-49)
 - 코덱 변환 Text:            {mp3·m4a 이름}.stt.txt·.stt.json (미지정 시 원본\\codec-stt) — 변환 후 자동 음성인식 (FR-50)
+- 화자분리 음성 Wav:         {원본이름}.spk-A.wav … (미지정 시 원본\\diar-wav) — 화자 분리
+- 화자분리 음성인식 Text:    {원본이름}.diar.stt.txt·.diar.stt.json·.diar.json (미지정 시 원본\\diar-stt) — 화자 분리
 """
 import json
 import os
@@ -22,9 +24,12 @@ from wavepro.audio.wavio import replace_file  # 백신 검사로 잠깐 잠긴 �
 PART_WAV_RE = re.compile(r"^(?P<base>.+)\.part-(?P<n>\d+)\.wav$", re.IGNORECASE)
 PART_TXT_RE = re.compile(r"^(?P<base>.+)\.stt-(?P<n>\d+)\.txt$", re.IGNORECASE)
 MERGE_WAV_RE = re.compile(r"^(?P<key>.+)\.merge\.wav$", re.IGNORECASE)
+SPK_WAV_RE = re.compile(r"^(?P<base>.+)\.spk-(?P<s>[A-Z])\.wav$", re.IGNORECASE)  # 화자 분리 결과
+DIAR_EXTS = (".wav", ".mp3", ".m4a")
 DEFAULT_SUBDIRS = {"full": "full-stt", "wav": "manual-part-wav", "part_txt": "manual-part-stt",
                    "auto_wav": "auto-part-wav", "auto_txt": "auto-part-stt",
-                   "merge_wav": "merge-wav", "merge_txt": "merge-stt", "codec_wav": "codec-wav", "codec_txt": "codec-stt"}
+                   "merge_wav": "merge-wav", "merge_txt": "merge-stt", "codec_wav": "codec-wav", "codec_txt": "codec-stt",
+                   "diar_wav": "diar-wav", "diar_txt": "diar-stt"}
 FOLDER_KEYS = tuple(DEFAULT_SUBDIRS)
 
 
@@ -40,6 +45,8 @@ class Folders:
     merge_txt: str = ""  # 병합 음성인식 Text 폴더 (v0.2.0)
     codec_wav: str = ""  # 코덱 변환 Wav 폴더: 음성 변환(mp3·m4a → .wav) 저장 위치 (v0.3.0, FR-49)
     codec_txt: str = ""  # 코덱 변환 Text 폴더: 변환한 .wav의 자동 음성인식 결과 (FR-50)
+    diar_wav: str = ""  # 화자분리 음성 Wav 폴더: 화자별 음성 (v0.2.0)
+    diar_txt: str = ""  # 화자분리 음성인식 Text 폴더: 대화록·화자 구간 (v0.2.0)
 
     def resolve(self, key):
         """지정했으면 그 폴더, 비었으면 원본 아래 기본 폴더."""
@@ -86,6 +93,14 @@ class Folders:
     def codec_txt_dir(self):
         return self.resolve("codec_txt")
 
+    @property
+    def diar_wav_dir(self):
+        return self.resolve("diar_wav")
+
+    @property
+    def diar_txt_dir(self):
+        return self.resolve("diar_txt")
+
     @classmethod
     def from_dict(cls, d):
         """설정 파일의 folders 값으로 만든다. 모르는 키나 문자열이 아닌 값은 무시한다(다른 버전 설정으로도 시작, V3-3)."""
@@ -97,7 +112,7 @@ class Folders:
 FOLDER_LABELS = {"full": "원본 음성인식 Text", "wav": "사용자 분할 음성 Wav", "part_txt": "사용자 분할 음성인식 Text",
                  "auto_wav": "자동 분할 음성 Wav", "auto_txt": "자동 분할 음성인식 Text",
                  "merge_wav": "병합 음성 Wav", "merge_txt": "병합 음성인식 Text", "codec_wav": "코덱 변환 Wav",
-                 "codec_txt": "코덱 변환 Text"}
+                 "codec_txt": "코덱 변환 Text", "diar_wav": "화자분리 음성 Wav", "diar_txt": "화자분리 음성인식 Text"}
 MERGE_CONFLICT_MESSAGE = "병합 폴더는 사용자 분할·자동 분할 폴더와 같은 폴더로 지정할 수 없습니다. 빨간 칸을 고치세요."
 
 
@@ -263,7 +278,7 @@ def list_sources(src):
     if not src.is_dir():
         return []
     files = [p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".wav"
-             and not PART_WAV_RE.match(p.name) and not MERGE_WAV_RE.match(p.name)]
+             and not PART_WAV_RE.match(p.name) and not MERGE_WAV_RE.match(p.name) and not SPK_WAV_RE.match(p.name)]
     return sorted(files, key=lambda p: p.name.lower())
 
 
@@ -447,3 +462,55 @@ def save_channel_result(folders, stem, text, words):
     meta["words"] = list(words)
     write_text_atomic(meta_path(folders, stem), json.dumps(meta, ensure_ascii=False, indent=1))
     write_text_atomic(full_stt_path(folders, stem), (text or "").strip())
+
+
+# ================= 화자 분리 (v0.2.0) =================
+def list_diar_sources(src):
+    """화자 분리 대상: 원본 폴더의 .wav·.mp3·.m4a (분할·병합·화자 분리 결과 제외), 이름순."""
+    src = Path(src)
+    if not src.is_dir():
+        return []
+    files = [p for p in src.iterdir() if p.is_file() and p.suffix.lower() in DIAR_EXTS
+             and not PART_WAV_RE.match(p.name) and not MERGE_WAV_RE.match(p.name) and not SPK_WAV_RE.match(p.name)]
+    return sorted(files, key=lambda p: p.name.lower())
+
+
+def diar_base(src_path):
+    """결과 파일 이름의 바탕. 확장자가 다른 같은 이름(a.wav, a.mp3)이 겹치지 않게 wav가 아니면 확장자를 붙인다."""
+    p = Path(src_path)
+    return p.stem if p.suffix.lower() == ".wav" else f"{p.stem}.{p.suffix[1:].lower()}"
+
+
+def diar_spk_wav_path(folders, base, letter):
+    return folders.diar_wav_dir / f"{base}.spk-{letter}.wav"
+
+
+def diar_txt_path(folders, base):
+    return folders.diar_txt_dir / f"{base}.diar.stt.txt"
+
+
+def diar_stt_json_path(folders, base):
+    return folders.diar_txt_dir / f"{base}.diar.stt.json"
+
+
+def diar_json_path(folders, base):
+    return folders.diar_txt_dir / f"{base}.diar.json"
+
+
+def diar_done(folders, base):
+    """대화록 두 파일이 모두 있으면 화자 분리 완료."""
+    try:
+        return diar_txt_path(folders, base).is_file() and diar_stt_json_path(folders, base).is_file()
+    except ValueError:
+        return False
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, obj):
+    write_text_atomic(Path(path), json.dumps(obj, ensure_ascii=False, indent=1))

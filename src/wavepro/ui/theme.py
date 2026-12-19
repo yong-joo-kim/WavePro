@@ -1,7 +1,9 @@
 """KRDS 표준형 스타일 토큰과 Qt 스타일시트 (NFR-06, 화면설계서 7장)."""
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QFont, QFontDatabase
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter
+from PySide6.QtWidgets import QLabel
 
 from wavepro.config import app_root
 
@@ -155,3 +157,19 @@ QTableWidget::item:selected {{ background: {c['primary-10']}; color: {c['gray-90
 QHeaderView::section {{ background: {c['secondary-5']}; border: 0; border-bottom: 1px solid {c['gray-20']}; padding: 6px; font-weight: 700; }}
 QToolTip {{ background: {c['gray-90']}; color: #ffffff; border: 0; padding: 6px 8px; font-size: 13px; }}
 """
+
+
+class ElideLabel(QLabel):
+    """칸이 좁으면 …로 줄여 그린다(기본 끝, 경로는 가운데). text()는 전체 글을 그대로 돌려준다 (D-06)."""
+
+    def __init__(self, *args, mode=Qt.TextElideMode.ElideRight, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mode = mode
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = self.contentsRect()  # 스타일시트 여백(padding)은 이미 빠져 있다
+        text = self.fontMetrics().elidedText(self.text(), self.mode, max(0, r.width()))
+        p.setPen(self.palette().windowText().color())
+        p.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+        p.end()

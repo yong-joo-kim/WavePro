@@ -2,10 +2,10 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIntValidator
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
-                               QTreeView, QVBoxLayout)
+from PySide6.QtGui import QGuiApplication, QIntValidator
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea, QTableWidget,
+                               QTableWidgetItem, QTreeView, QVBoxLayout, QWidget)
 
 from wavepro import config, paths
 from wavepro.paths import DEFAULT_SUBDIRS, FOLDER_KEYS, Folders
@@ -60,6 +60,8 @@ class FolderDialog(QDialog):
         ("merge_txt", "병합 음성인식 Text", "대화록 <b>키.merge.stt.txt</b>, 단어·화자·병합 시각·보정값 <b>키.merge.stt.json</b>"),
         ("codec_wav", "코덱 변환 Wav", "음성 변환(F8)으로 mp3·m4a를 바꾼 음성파일 <b>원본이름.wav</b> (PCM 16 bit, 8000 Hz, mono)"),
         ("codec_txt", "코덱 변환 Text", "음성 변환(F8)의 자동 음성인식 결과 <b>원본이름.stt.txt</b>, 단어 시간 <b>원본이름.stt.json</b>"),
+        ("diar_wav", "화자분리 음성 Wav", "화자 분리(F9)한 화자별 음성 <b>원본이름.spk-A.wav</b>, spk-B.wav … (원본과 같은 길이, 다른 화자 구간은 무음)"),
+        ("diar_txt", "화자분리 음성인식 Text", "화자 분리 대화록 <b>원본이름.diar.stt.txt</b>, 단어·화자 <b>.diar.stt.json</b>, 화자 구간 <b>.diar.json</b>"),
     ]
 
     def __init__(self, folders, parent=None):
@@ -108,9 +110,33 @@ class FolderDialog(QDialog):
         v.setContentsMargins(24, 20, 24, 16)
         v.setSpacing(12)
         v.addWidget(title)
-        v.addLayout(g)
+        # 칸이 12개라 1366×768에서는 화면보다 높다: 입력칸 묶음만 세로 스크롤, [확인]·[취소]는 아래에 고정
+        body = QWidget()
+        body.setLayout(g)
+        g.setContentsMargins(0, 0, 8, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(body)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body.setObjectName("folderBody")
+        body.setStyleSheet("#folderBody { background: transparent; }")
+        self.scroll.viewport().setStyleSheet("background: transparent;")
+        v.addWidget(self.scroll, 1)
         v.addWidget(buttons)
         self._refresh()
+        self._fit_height(body)
+
+    def _fit_height(self, body):
+        """내용이 다 보이는 높이로 열되, 사용 가능한 화면 높이(제목줄 몫 40px 제외)를 넘지 않게 한다(넘치면 스크롤)."""
+        scr = (self.parent().screen() if self.parent() is not None else None) or QGuiApplication.primaryScreen()
+        avail = scr.availableGeometry().height() - 40 if scr is not None else 10 ** 6
+        full = body.sizeHint().height()
+        rest = self.sizeHint().height() - self.scroll.sizeHint().height()  # 제목·단추·여백
+        self.scroll.setMinimumHeight(max(160, min(full, avail - rest)))
+        # 스크롤 영역은 내용 너비를 알리지 않으므로 직접 맞춘다(안내 글이 잘리지 않게, 화면 너비 안에서)
+        aw = scr.availableGeometry().width() - 80 if scr is not None else 10 ** 6
+        self.scroll.setMinimumWidth(min(body.sizeHint().width() + self.scroll.verticalScrollBar().sizeHint().width(), aw))
+        self.resize(self.sizeHint().width(), min(full + rest, avail))
 
     def _browse(self, edit):
         b = QPushButton("찾아보기…")
@@ -286,7 +312,7 @@ SHORTCUTS = [
     ("Ctrl+S", "편집 중인 텍스트 저장"), ("PgUp / PgDn", "이전 / 다음 파일"), ("Shift+↑ / ↓", "확대 / 축소"),
     ("Shift+S / Shift+A", "구간 맞춤 / 전체 보기"), ("Ctrl+↑ / ↓", "세로 확대 / 축소"), ("Del", "선택한 학습용 파일 쌍 삭제"),
     ("F6", "자동분할생성 창 열기"), ("Ctrl+Shift+↑ / ↓", "자동 분할 구간을 앞 / 뒤 구간과 합치기"), ("F7", "대화 병합 창 열기"),
-    ("F8", "음성 변환 창 열기 (mp3·m4a → .wav)"), ("Ctrl+L", "파일 목록"), ("Ctrl+O", "저장 폴더 설정"), ("F1", "단축키 안내"),
+    ("F8", "음성 변환 창 열기 (mp3·m4a → .wav)"), ("F9", "화자 분리 창 열기"), ("Ctrl+L", "파일 목록"), ("Ctrl+O", "저장 폴더 설정"), ("F1", "단축키 안내"),
 ]
 
 # 대화 병합 창 안의 단축키 (화면설계서 8.7, FR-21)
@@ -298,13 +324,17 @@ MERGE_SHORTCUTS = [
     ("Ctrl+Tab / Ctrl+Shift+Tab", "결과 탭 다음 / 이전"), ("Esc", "창 닫기"), ("F1", "단축키 안내"),
 ]
 
+# 화자 분리 창 안의 단축키 (화면설계서 10.6, FR-21)
+DIAR_SHORTCUTS = [("F5", "화자 분리 실행 (고른 파일)"), ("Space", "재생 / 일시정지"), ("Esc", "창 닫기 (처리 중이면 확인)")]
+
 
 class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("단축키 안내")
         self.resize(560, 720)
-        rows = SHORTCUTS + [("", "")] + [("[대화 병합] " + k, d) for k, d in MERGE_SHORTCUTS]
+        rows = SHORTCUTS + [("", "")] + [("[대화 병합] " + k, d) for k, d in MERGE_SHORTCUTS] \
+            + [("", "")] + [("[화자 분리] " + k, d) for k, d in DIAR_SHORTCUTS]
         t = QTableWidget(len(rows), 2)
         t.setHorizontalHeaderLabels(["키", "동작"])
         t.verticalHeader().hide()

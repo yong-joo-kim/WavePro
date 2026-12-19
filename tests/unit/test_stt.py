@@ -334,3 +334,21 @@ def test_keepalive_on_real_socket():
         assert h.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
     finally:
         h.sock.close()
+
+
+def test_api_key_hidden_in_printed_config(tmp_path):
+    """NFR-01: 설정이 오류 화면(pytest 인자 값)·로그에 찍혀도 API 키는 가린다. 값과 저장은 그대로다."""
+    import copy
+    import json
+    from _pytest._io.saferepr import saferepr
+    key = "sk-SECRET1234567890"
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"stt": {"server": {"host": "h"}, "api_key": key}}), encoding="utf-8")
+    cfg = config.load(p)
+    stt = config.load_stt(cfg)
+    for shown in (repr(cfg), str(cfg), repr(stt), saferepr(stt, maxsize=10000), repr(copy.deepcopy(stt)),
+                  repr(config.masked({"stt": {"api_key": key}}))):
+        assert key not in shown and "sk-********" in shown
+    assert stt["api_key"] == key and cfg["stt"]["api_key"] == key
+    config.save(cfg, p)
+    assert json.loads(p.read_text(encoding="utf-8"))["stt"]["api_key"] == key

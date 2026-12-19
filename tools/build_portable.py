@@ -150,6 +150,9 @@ def main():
     fonts = ROOT / "src" / "wavepro" / "assets" / "fonts"
     if fonts.is_dir() and any(fonts.iterdir()):
         cmd += ["--add-data", f"{fonts};wavepro/assets/fonts"]  # theme.load_fonts가 찾는 위치
+    models = ROOT / "src" / "wavepro" / "models"
+    if models.is_dir() and any(models.glob("*.npz")):
+        cmd += ["--add-data", f"{models};wavepro/models"]  # 화자 분리 모델 (diarize·ivector·framenet이 찾는 위치)
     cmd.append(str(ROOT / "src" / "wavepro" / "__main__.py"))
     subprocess.run(cmd, check=True)
     ensure_media(APP)

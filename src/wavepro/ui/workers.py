@@ -8,7 +8,7 @@ from functools import partial
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from wavepro import paths
+from wavepro import config, paths
 from wavepro.audio import convert, merge, transcode, wavio
 from wavepro.stt import client, dialog
 from wavepro.ui.decoder import qt_decode
@@ -260,7 +260,7 @@ class MergeJob(QObject):
                 if not got:
                     self._fail(f"{self._label(side)} 인식 실패: {err}")
                     return
-                stt = dict(got[0])
+                stt = config.masked(got[0])
                 stt["result"] = dict(stt.get("result") or {}, word_alignment=True)  # 대화록은 단어 시간으로 만든다
                 self._emit(f"{self._label(side)} 인식", side, 0.0)
                 w = self.stt_factory(cur["pcm"][side], stt, got[1], self.parent())
@@ -403,3 +403,62 @@ class ConvertWorker(QThread):
                 res["failed"].append((idx, f"{type(e).__name__}: {e}"))
                 self.fileDone.emit(self, idx, "fail", f"{type(e).__name__}: {e}")
         self.allDone.emit(self, res)
+
+
+class DiarWorker(QThread):
+    """화자 분리 작업 (diar_job.run / diar_job.redo)을 파일마다 차례로 실행한다. 한 파일이 실패해도 다음 파일을 계속한다.
+    신호에 작업자 자신을 실어 보내고, 받는 쪽(화자 분리 창)은 바운드 메서드로 연결한다(람다 연결 금지).
+    items: [(항목 번호, 원본 경로)] — redo가 있으면 (항목 번호, 원본 경로, 구간, 이름) 한 건."""
+    fileStarted = Signal(object, int)                    # (작업자, 항목 번호)
+    progressed = Signal(object, int, int, float, str)    # (작업자, 항목 번호, 단계 1~5, 0~1, 글자)
+    fileDone = Signal(object, int, object, str)          # (작업자, 항목 번호, 결과 dict 또는 None, 오류 ("" 성공, "중지"))
+    allDone = Signal(object, bool)                       # (작업자, 중지했는지)
+
+    def __init__(self, items, folders, stt_cfg=None, model=None, params=None, do_stt=True, decode=None,
+                 transcribe=None, redo=False, parent=None):
+        super().__init__(parent)
+        self.items = list(items)
+        self.folders, self.stt_cfg, self.model, self.params = folders, stt_cfg, model, params
+        self.do_stt, self.redo = do_stt, redo
+        self._decode = decode or qt_decode
+        self._transcribe = transcribe
+        self.stop_event = threading.Event()
+        self.tag = None
+
+    def cancel(self):
+        self.stop_event.set()
+
+    @property
+    def cancelled(self):
+        return self.stop_event.is_set()
+
+    def run(self):
+        from wavepro import diar_job
+        from wavepro.audio import diarize
+        for it in self.items:
+            idx, src = it[0], it[1]
+            if self.stop_event.is_set():
+                break
+            self.fileStarted.emit(self, idx)
+
+            def prog(step, v, msg, idx=idx):
+                self.progressed.emit(self, idx, int(step), float(v), str(msg))
+            try:
+                if self.redo:
+                    res = diar_job.redo(src, self.folders, it[2], it[3], self.stt_cfg, self._decode, self._transcribe,
+                                        self.do_stt, prog, self.stop_event, self.model)
+                else:
+                    res = diar_job.run(src, self.folders, self.stt_cfg, self._decode, self._transcribe, self.params,
+                                       self.do_stt, prog, self.stop_event, self.model)
+                self.fileDone.emit(self, idx, res, "")
+            except (diarize.DiarizeStopped, transcode.ConvertStopped):
+                self.fileDone.emit(self, idx, None, "중지")
+            except client.SttError as e:
+                self.fileDone.emit(self, idx, None, "중지" if self.stop_event.is_set() else f"음성인식 실패: {e}")
+            except (diar_job.DiarError, transcode.ConvertError, wavio.UnsupportedWav) as e:
+                self.fileDone.emit(self, idx, None, str(e))
+            except OSError as e:
+                self.fileDone.emit(self, idx, None, f"파일 오류: {e}")
+            except Exception as e:  # 예상 못 한 오류도 화면에 알린다
+                self.fileDone.emit(self, idx, None, f"{type(e).__name__}: {e}")
+        self.allDone.emit(self, self.stop_event.is_set())

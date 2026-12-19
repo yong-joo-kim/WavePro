@@ -25,6 +25,9 @@ DEFAULT_MODEL = "model_v2"
 DEFAULT_MERGE = {"make_wav": True, "wav_channels": "mono", "agent_side": "tx"}
 # 음성 변환 옵션 기본값: 변환 후 자동 음성인식 끔 (FR-50)
 DEFAULT_CONVERT = {"auto_stt": False}
+# 화자 분리 옵션 기본값: 화자 수 자동(0), 분리 후 음성인식 켬
+DEFAULT_DIAR = {"n_speakers": 0, "stt": True}
+MAX_DIAR_SPEAKERS = 6
 
 DEFAULT = {
     "model": DEFAULT_MODEL,
@@ -32,11 +35,12 @@ DEFAULT = {
     "nr_level": 2,        # 노이즈 제거: 0 사용 안 함, 1 약, 2 중, 3 강
     # 저장 폴더 7곳(v0.2.0에 병합 폴더 2곳 추가). 두 병합 항목이 없는 예전 설정은 비워 둔 것(기본 폴더)으로 읽는다
     "folders": {"src": "", "full": "", "wav": "", "part_txt": "", "auto_wav": "", "auto_txt": "", "merge_wav": "", "merge_txt": "", "codec_wav": "",
-                "codec_txt": ""},
+                "codec_txt": "", "diar_wav": "", "diar_txt": ""},
     # 대화 병합 창 도구 모음의 옵션 (v0.3.0): 병합 Wav 생성 여부·채널 "mono"(기본) / "stereo" (FR-47),
     # 상담사 파일 "tx"(기본, rx = 고객) / "rx"(tx = 고객) (FR-48)
     "merge": dict(DEFAULT_MERGE),
     "convert": dict(DEFAULT_CONVERT),  # 음성 변환 창의 옵션 (FR-50)
+    "diar": dict(DEFAULT_DIAR),  # 화자 분리 창의 옵션
 }
 
 # ZIEUM 스트리밍 음성인식 요청에 쓰는 고정 항목
@@ -63,6 +67,32 @@ def _merge(base, over):
     return base
 
 
+SECRET_KEYS = ("api_key",)
+
+
+class Masked(dict):
+    """화면에 찍힐 때(repr·str) API 키를 가리는 dict. 값과 저장(json)은 그대로다.
+    pytest 오류 화면은 실패한 함수의 인자 값을 그대로 찍으므로 키가 새지 않게 한다 (NFR-01)."""
+
+    def __repr__(self):
+        return "{" + ", ".join(f"{k!r}: {mask(v)!r}" if k in SECRET_KEYS and isinstance(v, str) else f"{k!r}: {v!r}"
+                               for k, v in self.items()) + "}"
+
+    __str__ = __repr__
+
+    def __deepcopy__(self, memo):
+        return Masked(copy.deepcopy(dict(self), memo))
+
+
+def masked(d):
+    """d와 그 안의 dict(한 단계)를 Masked로 감싼다."""
+    out = Masked(d)
+    for k, v in out.items():
+        if isinstance(v, dict) and not isinstance(v, Masked):
+            out[k] = Masked(v)
+    return out
+
+
 def load(path=None):
     cfg = copy.deepcopy(DEFAULT)
     p = Path(path or CONFIG_PATH)
@@ -74,7 +104,8 @@ def load(path=None):
     cfg.pop("cer_config", None)  # 예전 버전 설정 항목 정리
     cfg["merge"] = merge_options(cfg)
     cfg["convert"] = convert_options(cfg)
-    return cfg
+    cfg["diar"] = diar_options(cfg)
+    return masked(cfg)
 
 
 def convert_options(cfg):
@@ -82,6 +113,16 @@ def convert_options(cfg):
     m = cfg.get("convert")
     on = m.get("auto_stt") if isinstance(m, dict) else None
     return {"auto_stt": on if isinstance(on, bool) else DEFAULT_CONVERT["auto_stt"]}
+
+
+def diar_options(cfg):
+    """화자 분리 옵션을 정리한 새 dict. 없거나 잘못된 값은 기본값(화자 수 자동·음성인식 켬)."""
+    m = cfg.get("diar")
+    m = m if isinstance(m, dict) else {}
+    n, stt = m.get("n_speakers"), m.get("stt")
+    ok_n = isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_DIAR_SPEAKERS
+    return {"n_speakers": n if ok_n else DEFAULT_DIAR["n_speakers"],
+            "stt": stt if isinstance(stt, bool) else DEFAULT_DIAR["stt"]}
 
 
 def merge_options(cfg):
@@ -131,7 +172,7 @@ def load_stt(cfg):
     if not stt["api_key"]:
         raise SttConfigError("음성인식 API 키가 없습니다. [설정] → [음성인식 서버 설정]에서 입력하세요.")
     stt["source"] = "WavePro 설정"
-    return stt
+    return masked(stt)
 
 
 def mask(key):

@@ -225,7 +225,7 @@ def test_folder_dialog_requires_source(qtbot, tmp_path):
     assert dlg.result() == 0 and "필수" in dlg.src_hint.text()
     dlg.src.setText(str(tmp_path))
     assert list(dlg.edits) == ["full", "wav", "part_txt", "auto_wav", "auto_txt", "merge_wav", "merge_txt",
-                               "codec_wav", "codec_txt"]  # v0.2.0 FR-02: 7곳 + FR-49: 코덱 변환 Wav + FR-50: 코덱 변환 Text
+                               "codec_wav", "codec_txt", "diar_wav", "diar_txt"]  # FR-02 7곳 + FR-49·50 코덱 변환 + 화자 분리 2곳
     assert dlg.edits["wav"].placeholderText() == f"비우면: {tmp_path}\\manual-part-wav"
     assert dlg.edits["auto_txt"].placeholderText() == f"비우면: {tmp_path}\\auto-part-stt"
     dlg.edits["wav"].setText(str(tmp_path / "W"))

@@ -40,3 +40,37 @@ def speech_wav(tmp_path):
         wavio.write(p, synth_speech(dur, rate, channels), rate, sampwidth)
         return p
     return make
+
+
+def _secrets():
+    """이 PC의 config.local.json에 있는 API 키. 실패 보고에서 가릴 대상이다."""
+    from wavepro import config
+    try:
+        key = config.load(config.app_root() / "config.local.json")["stt"]["api_key"]
+    except Exception:  # noqa: BLE001 - 설정이 없거나 깨져도 시험은 돌아야 한다
+        return []
+    return [key] if key and len(key) >= 6 else []
+
+
+_SECRETS = _secrets()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """실패 보고(오류 위치의 인자·지역 변수, 출력)에 API 키가 찍히면 가린 값으로 바꾼다 (NFR-01).
+    설정 dict는 config.Masked가 가리지만 문자열 변수(key, 머리글 값)는 이 단계에서 가린다."""
+    outcome = yield
+    rep = outcome.get_result()
+    if not _SECRETS:
+        return
+    from wavepro import config
+
+    def scrub(s):
+        for k in _SECRETS:
+            s = s.replace(k, config.mask(k))
+        return s
+    if rep.longrepr is not None:
+        text = str(rep.longrepr)
+        if any(k in text for k in _SECRETS):
+            rep.longrepr = scrub(text)
+    rep.sections = [(name, scrub(body)) for name, body in rep.sections]

@@ -1,22 +1,23 @@
 {
-  "phase": "P0",
+  "phase": "P5",
   "gates": {
-    "P0": "pending",
-    "P1": "pending",
-    "P2": "pending",
-    "P3": "pending",
-    "P4": "pending",
+    "P0": "approved",
+    "P1": "approved",
+    "P2": "approved",
+    "P3": "passed",
+    "P4": "passed",
     "P5": "pending",
     "P6": "pending",
     "P7": "pending"
   },
-  "loop": 0,
+  "loop": 1,
   "version": "0.1.0",
-  "target_version": "0.1.0",
-  "note": "2026-12-18 WavePro v0.1.0 시작: 원본 파형·인식, 사용자 분할, 자동분할생성, 노이즈 제거, 대화 병합(F7), 음성 변환(F8)을 기본 기능으로 포함(FR-01~50, 시험 360건). 다음 신규 기능은 P0(개발계획)부터 진행한다.",
+  "target_version": "0.2.0",
+  "note": "2026-12-19: 화자 분리 P5 중. 경미 dm-6·7·8·9·12 수정과 시험 5건 추가, 전체 393 통과(시험결과 11.3). 판정기 다시 학습(시험결과 11.6), dm-10·11 시험 조치(11.7), 전체 400 통과. 인식 단계 중지 → 처리 전 상태로 되돌림(사용자 결정, 11.8), 전체 402 통과. 남은 일: 실서버 시험 2건(새 서버 키 401) → P6 → P7.",
   "artifacts": [
     "docs/01_pm/개발계획서.md",
     "docs/01_pm/개발계획서_대화병합.md",
+    "docs/01_pm/개발계획서_화자분리.md",
     "docs/02_requirements/requirements.md",
     "docs/03_design/화면설계서.md",
     "docs/03_design/ui/mockup.html",
@@ -26,6 +27,8 @@
     "src/wavepro/",
     "tests/",
     "tools/build_portable.py",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs/03_design/ui/diar_window.png",
+    "docs/03_design/ui/diar_window_segments.png"
   ]
 }

@@ -637,7 +637,7 @@ class ConvertWindow(QDialog):
         if pcm is None:
             self._stt_end(idx, why)
             return
-        stt = dict(self.stt_got[0])
+        stt = config.masked(self.stt_got[0])
         stt["result"] = dict(stt.get("result") or {}, word_alignment=True)  # 단어 시간도 남긴다 (.stt.json)
         w = self.main.stt_factory(pcm, stt, self.stt_got[1], self.main)
         w.progressed.connect(self._on_stt_progress)

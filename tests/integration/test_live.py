@@ -262,3 +262,74 @@ def test_live_oi06_concurrent():
         st, info, sec, _ = res.get(side, ("timeout", "", 0.0, 0.0))
         print(f"[OI-06] {side}: {st} · {'단어 ' + str(info) if st == 'ok' else info} · {sec:.1f}초")
     assert set(res) == {"rx", "tx"}
+
+
+# ================= 화자 분리 실서버 (P5, 개발계획서_화자분리 3.2 인식 품질) =================
+# 실제 한 채널 통화 녹음(m4a 변환) 1건. 파일 이름에 사람 이름이 있어 저장소에는 적지 않고 "통화 "로 시작하는 첫 파일을 쓴다
+CALL_WAV = next(iter(sorted((ROOT / "data" / "sample" / "codec-wav").glob("통화 *.wav"))), ROOT / "data" / "sample" / "codec-wav" / "없음.wav")
+
+
+def _diar_stt_or_skip():
+    s = _stt_or_skip()
+    ok, msg = client.health(s["server"])
+    if not ok:
+        pytest.skip(f"음성인식 서버 응답 없음: {msg}")
+    return s
+
+
+def _chars(text):
+    return "".join(ch for ch in (text or "") if not ch.isspace())
+
+
+@need_pair
+def test_live_diarize_1005_mix_vs_channels(tmp_path):
+    """1005 rx+tx를 모노로 섞어 화자 분리(2명) 후 화자별 인식 → 채널을 따로 인식한 글자 수와 비교한다."""
+    import difflib
+    from wavepro import diar_job
+    from wavepro.audio import diarize, features as F
+    s = _diar_stt_or_skip()
+    a_rx, a_tx = wavio.read(PAIR[0]), wavio.read(PAIR[1])
+    rx, tx = F.prepare(a_rx.samples, a_rx.rate), F.prepare(a_tx.samples, a_tx.rate)
+    n = min(len(rx), len(tx))
+    src = tmp_path / "1005_mix.wav"
+    wavio.write(src, (rx[:n] + tx[:n])[:, None], F.STT_RATE, 2)
+    f = paths.Folders(src=str(tmp_path))
+    t0 = time.perf_counter()
+    out = diar_job.run(src, f, stt_cfg=s, params=diarize.Params(n_speakers=2))
+    el = time.perf_counter() - t0
+    rec = json.loads(paths.diar_stt_json_path(f, "1005_mix").read_text(encoding="utf-8"))
+    by_spk = {}
+    for w in rec["words"]:
+        by_spk.setdefault(w["speaker"], []).append(w["word"])
+    ch = {side: (_recognize(_pcm(side), s, side)[0].get("transcript") or "") for side in ("rx", "tx")}
+    # 화자 ↔ 채널 대응: 글자 유사도가 큰 쪽
+    sim = lambda a, b: difflib.SequenceMatcher(None, _chars(a), _chars(b)).ratio()
+    spk = {k: " ".join(v) for k, v in by_spk.items()}
+    best = max(((0, 1), (1, 0)), key=lambda m: sim(spk.get(m[0], ""), ch["rx"]) + sim(spk.get(m[1], ""), ch["tx"]))
+    ratios = {side: sim(spk.get(best[i], ""), ch[side]) for i, side in enumerate(("rx", "tx"))}
+    n_diar, n_ch = len(_chars("".join(spk.values()))), len(_chars(ch["rx"] + ch["tx"]))
+    print(f"\n[화자 분리 1005] {n / F.STT_RATE:.1f}초, 화자 {out['n_speakers']}명, 처리+인식 {el:.1f}초")
+    print(f"  글자 수: 화자별 {n_diar} / 채널별 {n_ch} ({n_diar / max(n_ch, 1) * 100:.0f}%), 유사도 rx {ratios['rx']:.2f} · tx {ratios['tx']:.2f}")
+    print(out["text"][:600])
+    assert out["n_speakers"] == 2
+    assert n_diar >= 0.8 * n_ch            # 화자별 인식 글자가 채널별 인식의 80% 이상
+    assert min(ratios.values()) >= 0.6      # 화자마다 같은 채널 인식과 60% 이상 같음
+
+
+@pytest.mark.skipif(not CALL_WAV.is_file(), reason="실제 모노 통화 샘플 없음")
+def test_live_diarize_real_mono_call(tmp_path):
+    """실제 모노 통화(m4a를 변환한 wav)를 화자 수 자동으로 분리·인식해 대화록을 만든다(사람이 듣고 확인)."""
+    from wavepro import diar_job
+    s = _diar_stt_or_skip()
+    src = tmp_path / CALL_WAV.name
+    shutil.copy(CALL_WAV, src)
+    f = paths.Folders(src=str(tmp_path))
+    t0 = time.perf_counter()
+    out = diar_job.run(src, f, stt_cfg=s)
+    el = time.perf_counter() - t0
+    text = paths.diar_txt_path(f, out["base"]).read_text(encoding="utf-8")
+    print(f"\n[화자 분리 실제 통화] {out['duration']:.1f}초, 화자 {out['n_speakers']}명, 말한 시간 "
+          f"{[round(t, 1) for t in out['speaker_time']]}, 처리+인식 {el:.1f}초")
+    print(text[:1200])
+    assert out["n_speakers"] >= 1 and text.strip()
+    assert paths.diar_done(f, out["base"])

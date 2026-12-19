@@ -1,5 +1,6 @@
 """화자 분리 창 화면 시험: 가짜 디코더·가짜 음성인식을 주입해 서버·Qt 디코더 없이 흐름을 확인한다."""
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -66,10 +67,20 @@ def names(d):
     return [d.list.item(i).text() for i in range(d.list.count())]
 
 
+def recheck(d, i):
+    """끝난 파일은 체크가 풀리므로 다시 처리하려면 다시 체크한다."""
+    d.list.item(i).setCheckState(Qt.CheckState.Checked)
+
+
 def pick(d, qtbot, name):
+    """그 파일을 목록에서 고르고 그 파일만 체크한다([▶ 분리]는 체크한 파일을 처리)."""
     i = [p.name for p in d.files].index(name)
     d.list.setCurrentRow(i)
     qtbot.waitUntil(lambda: d.x is not None, timeout=5000)
+    for k in range(d.list.count()):
+        it = d.list.item(k)
+        if it.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            it.setCheckState(Qt.CheckState.Checked if k == i else Qt.CheckState.Unchecked)
     return i
 
 
@@ -79,7 +90,12 @@ def test_menu_f9_lists_wav_mp3_m4a(dw, qtbot):
     assert [p.name for p in d.files] == ["a_0001.wav", "깨짐.m4a", "통화1.wav", "통화2.mp3"]
     assert all(t.startswith("○") for t in names(d))
     assert d.cmb_n.currentData() == 2 and d.chk_stt.isChecked()
-    assert "diar-wav" in d.lbl_out.text() and "diar-stt" in d.lbl_out.text()
+    src = d.folder
+    # 윗부분은 음성 변환 창과 같은 구조: 실행 + 원본 폴더 / 저장 위치 / 선택·화자 수·개수 / 음성인식 + Text 저장 위치
+    assert d.lbl_folder.text() == src
+    assert d.lbl_out.text() == f"저장 위치: {Path(src) / 'diar-wav'} (기본값)"
+    assert d.lbl_txt.text() == f"Text 저장 위치: {Path(src) / 'diar-stt'} (기본값)"
+    assert d.lbl_sum.text().startswith("4개")
 
 
 def test_run_current_writes_results_and_shows_dialog(dw, qtbot):
@@ -125,8 +141,8 @@ def test_batch_mp3_without_stt_and_failure(dw, qtbot):
     assert config.load()["diar"]["stt"] is False  # 옵션은 저장된다
     for n in ("통화2.mp3", "깨짐.m4a"):
         d.list.item([p.name for p in d.files].index(n)).setCheckState(Qt.CheckState.Checked)
-    assert d.btn_batch.isEnabled()
-    d.btn_batch.click()
+    assert d.btn_run.isEnabled()
+    d.btn_run.click()
     qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
     st = {p.name: d.state[p] for p in d.files}
     assert st["통화2.mp3"] == "split" and st["깨짐.m4a"].startswith("fail")
@@ -141,6 +157,7 @@ def test_overwrite_asks_and_no_keeps(dw, qtbot):
     d.btn_run.click()
     qtbot.waitUntil(lambda: d.worker is None and d.state[d.files[i]] == "done", timeout=60000)
     dw.answers["yes_no"] = False
+    recheck(d, i)
     d.btn_run.click()
     assert dw.answers["asked"][-1] == "덮어쓰기 확인" and d.worker is None
 
@@ -150,7 +167,7 @@ def test_stt_without_key_is_refused(dw, qtbot):
     d = open_diar(dw, qtbot)
     pick(d, qtbot, "통화1.wav")
     d.btn_run.click()
-    assert d.worker is None and d.msg.text().startswith("✕") and "분리 후 음성인식" in d.msg.text()
+    assert d.worker is None and d.msg.text().startswith("✕") and "분리 후 자동 음성인식" in d.msg.text()
 
 
 def test_search_filters_list(dw, qtbot):
@@ -192,6 +209,7 @@ def test_failed_file_with_old_result_still_asks_overwrite(dw, qtbot):
     d._row_text(i)
     assert names(d)[i].startswith("✕")
     dw.answers["yes_no"] = False
+    recheck(d, i)
     d.btn_run.click()
     assert dw.answers["asked"][-1] == "덮어쓰기 확인" and d.worker is None
 
@@ -357,7 +375,7 @@ def test_fr62_stop_leaves_no_partial_result(dw, qtbot):
     rows = [[p.name for p in d.files].index(n) for n in ("통화1.wav", "통화2.mp3")]
     for r in rows:
         d.list.item(r).setCheckState(Qt.CheckState.Checked)
-    d.btn_batch.click()
+    d.btn_run.click()
     qtbot.waitUntil(lambda: d.state[d.files[rows[0]]] == "busy" and "음성인식" in d.lbl_step.text(), timeout=60000)
     d.btn_stop.click()
     qtbot.waitUntil(lambda: d.worker is None, timeout=30000)
@@ -371,3 +389,93 @@ def test_fr62_stop_leaves_no_partial_result(dw, qtbot):
     assert not out.exists() or not [q for q in out.iterdir() if q.suffix in (".new", ".tmp")]  # 임시 파일 없음
     assert [names(d)[r][0] for r in rows] == ["○", "○"]
     assert d.lbl_step.text().startswith("중지했습니다")
+
+
+def _step_texts(d, qtbot, monkeypatch, run):
+    """실행 중 하단 단계 글자를 모두 모은다."""
+    seen = []
+    orig = d.lbl_step.setText
+    monkeypatch.setattr(d.lbl_step, "setText", lambda t: (seen.append(t), orig(t)))
+    run()
+    qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
+    return [t for t in seen if "단계" in t]
+
+
+def test_step_counter_counts_only_steps_taken(dw, qtbot, monkeypatch):
+    """하단 단계는 실제로 거치는 단계만 1/N…N/N으로 차례대로 센다(사용자 보고 2026-12-19).
+    음성인식 켬: 1/4~4/4, 끔: 1/3~3/3, 다시 만들기: 분리 단계 없이 1/3~3/3(인식 켬). 마지막은 'N/N 완료'."""
+    import re
+    d = open_diar(dw, qtbot)
+    i = pick(d, qtbot, "통화1.wav")
+
+    def order(texts):
+        nums = [tuple(map(int, re.search(r"단계 (\d)/(\d)", t).groups())) for t in texts]
+        return nums, [a for k, (a, _) in enumerate(nums) if k == 0 or nums[k - 1][0] != a]
+
+    texts = _step_texts(d, qtbot, monkeypatch, d.btn_run.click)
+    nums, seq = order(texts)
+    assert seq == [1, 2, 3, 4] and {n for _, n in nums} == {4} and texts[-1].endswith("단계 4/4 완료")
+    d.chk_stt.setChecked(False)
+    dw.answers["yes_no"] = True  # 덮어쓰기 확인
+    recheck(d, i)
+    texts = _step_texts(d, qtbot, monkeypatch, d.btn_run.click)
+    nums, seq = order(texts)
+    assert seq == [1, 2, 3] and {n for _, n in nums} == {3}
+    assert texts[-1].endswith("단계 3/3 완료") and not any("음성인식" in t for t in texts)
+    assert not any("화자 분리 · 완료" in t for t in texts)  # 분리 단계 중간에 '완료'가 끼지 않는다
+    d.chk_stt.setChecked(True)
+    d.table.cellWidget(0, 4).setCurrentIndex(1 - d.segs[0].speaker)
+    texts = _step_texts(d, qtbot, monkeypatch, d.btn_redo.click)
+    nums, seq = order(texts)
+    assert seq == [1, 2, 3] and {n for _, n in nums} == {3} and texts[-1].endswith("단계 3/3 완료")
+    assert d.cur == i
+
+
+def test_wave_click_while_playing_moves_playback(dw, qtbot, monkeypatch):
+    """재생 중 파형을 누르면 누른 자리부터 이어서 재생한다(사용자 보고 2026-12-19). 멈춰 있으면 위치만 옮긴다."""
+    from PySide6.QtCore import QPoint
+    d = open_diar(dw, qtbot)
+    pick(d, qtbot, "통화1.wav")
+    played = []
+    playing = [False]
+    monkeypatch.setattr(d.player, "play", lambda tag, sig, rate, start, end=None: played.append(start))
+    monkeypatch.setattr(d.player, "is_playing", lambda: playing[0])
+    qtbot.waitUntil(lambda: d.wave.width() > 200, timeout=3000)
+    r = d.wave._plot_rect()
+
+    def click(frac):
+        x = int(r.left() + r.width() * frac)
+        qtbot.mouseClick(d.wave, Qt.MouseButton.LeftButton, pos=QPoint(x, int(r.center().y())))
+        return d.wave.playhead
+
+    t = click(0.3)
+    assert t > 0 and played == []  # 멈춰 있으면 재생하지 않는다
+    playing[0] = True
+    t = click(0.7)
+    assert len(played) == 1 and abs(played[0] - t) < 1e-6 and abs(d.band.playhead - t) < 1e-6
+
+
+def test_run_button_processes_checked_files_only(dw, qtbot):
+    """[▶ 분리](F5) 하나로 체크한 파일만 차례로 처리한다(음성 변환 창과 같음). 고르기만 한 파일은 처리하지 않는다
+    (2026-12-19 사용자 요청: [화자 분리 실행]·[체크한 파일 일괄 처리] → [▶ 분리], [분리 후 자동 음성인식])."""
+    d = open_diar(dw, qtbot)
+    assert d.btn_run.text() == "▶ 분리" and d.chk_stt.text() == "분리 후 자동 음성인식"
+    assert not hasattr(d, "btn_batch")
+    i = [p.name for p in d.files].index("통화1.wav")
+    d.list.setCurrentRow(i)
+    qtbot.waitUntil(lambda: d.x is not None, timeout=5000)
+    assert not d.btn_run.isEnabled()  # 체크한 파일이 없으면 꺼짐
+    d.sc_run.activated.emit()  # F5도 체크한 파일이 없으면 시작하지 않는다
+    assert d.worker is None and "체크" in d.msg.text()
+    d.check_all()
+    rows = d.checked_rows()
+    assert d.btn_run.isEnabled() and len(rows) == 4
+    for k in rows:
+        if d.files[k].name != "통화1.wav":
+            d.list.item(k).setCheckState(Qt.CheckState.Unchecked)
+    d.list.item([p.name for p in d.files].index("통화2.mp3")).setCheckState(Qt.CheckState.Checked)
+    d.sc_run.activated.emit()
+    qtbot.waitUntil(lambda: d.worker is None and d.total == 2, timeout=60000)
+    st = {p.name: d.state[p] for p in d.files}
+    assert st["통화1.wav"] == "done" and st["통화2.mp3"] == "done" and st["a_0001.wav"] in ("", "todo")
+    assert d.checked_rows() == []  # 끝난 파일은 체크가 풀린다

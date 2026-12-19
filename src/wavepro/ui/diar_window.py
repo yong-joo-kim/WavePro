@@ -1,9 +1,9 @@
 """화자 분리 창 (F9, 개발계획서_화자분리 4장).
 
 원본 음성 폴더의 wav·mp3·m4a를 목록으로 보여 주고, 고른 파일의 목소리를 화자 A·B…로 나눈다.
-- [화자 분리 실행](F5): 지금 고른 파일 한 건. [체크한 파일 일괄 처리]: 체크한 파일을 차례로.
+- [▶ 분리](F5): 체크한 파일을 차례로 처리한다(음성 변환 창의 [▶ 변환]과 같은 방식, 2026-12-19 사용자 요청).
 - 화자별 WAV(원본과 같은 길이, 다른 화자 구간은 무음)를 '화자분리 음성 Wav' 폴더에, 대화록·화자 구간을
-  '화자분리 음성인식 Text' 폴더에 저장한다(paths 참고). [분리 후 음성인식]을 끄면 화자 구간과 화자별 WAV만 만든다.
+  '화자분리 음성인식 Text' 폴더에 저장한다(paths 참고). [분리 후 자동 음성인식]을 끄면 화자 구간과 화자별 WAV만 만든다.
 - 파형 아래 화자띠로 누가 언제 말했는지 색과 글자로 보인다(색만으로 구분하지 않음, KRDS).
 - 화자 이름 바꾸기(다시 인식하지 않음), 구간표에서 구간의 화자 바꾸기 → [화자별 다시 만들기].
 작업은 workers.DiarWorker(작업 스레드)가 하고, 이 창은 진행 신호를 바운드 메서드로 받는다(람다 연결 금지).
@@ -159,24 +159,41 @@ class DiarWindow(QDialog):
         root.addWidget(hint)
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        self.btn_run = QPushButton("▶ 화자 분리 실행 (F5)")
+        self.btn_run = QPushButton("▶ 분리")
         self.btn_run.setProperty("kind", "primary")
         self.btn_run.setMinimumHeight(40)
-        self.btn_run.setToolTip("목록에서 고른 파일 한 건을 화자 분리합니다")
-        self.btn_run.clicked.connect(self.run_current)
-        self.btn_batch = QPushButton("▶ 체크한 파일 일괄 처리")
-        self.btn_batch.setMinimumHeight(40)
-        self.btn_batch.setToolTip("목록에서 체크한 파일을 차례로 화자 분리합니다")
-        self.btn_batch.clicked.connect(self.run_checked)
+        self.btn_run.setToolTip("체크한 파일을 모두 차례로 화자 분리합니다 (F5)")
+        self.btn_run.clicked.connect(self.run_checked)
         self.btn_stop = QPushButton("■ 중지")
         self.btn_stop.setProperty("kind", "danger")
         self.btn_stop.setMinimumHeight(40)
         self.btn_stop.setToolTip("처리 중인 파일을 멈춥니다. 그 파일의 결과는 완성되지 않습니다")
         self.btn_stop.clicked.connect(self.stop)
-        for b in (self.btn_run, self.btn_batch, self.btn_stop):
+        for b in (self.btn_run, self.btn_stop):
             bar.addWidget(b)
         bar.addSpacing(12)
-        bar.addWidget(QLabel("화자 수"))
+        bar.addWidget(QLabel("원본 음성 폴더"))
+        self.lbl_folder = ElideLabel(objectName="paneSub", mode=Qt.TextElideMode.ElideMiddle)  # 긴 경로는 가운데를 …로
+        self.lbl_folder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_folder.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bar.addWidget(self.lbl_folder, 1)
+        root.addLayout(bar)
+        # 2줄: 화자별 음성 저장 위치
+        self.lbl_out = QLabel(objectName="hint")  # 저장 위치: … (저장 폴더 설정의 '화자분리 음성 Wav')
+        self.lbl_out.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_out.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.lbl_out)
+        # 3줄: 전체 선택·해제, 화자 수 … 개수
+        opt = QHBoxLayout()
+        opt.setSpacing(8)
+        self.btn_all = QPushButton("전체 선택")
+        self.btn_all.clicked.connect(self.check_all)
+        self.btn_none = QPushButton("전체 해제")
+        self.btn_none.clicked.connect(self.check_none)
+        opt.addWidget(self.btn_all)
+        opt.addWidget(self.btn_none)
+        opt.addSpacing(8)
+        opt.addWidget(QLabel("화자 수"))
         self.cmb_n = QComboBox()
         self.cmb_n.addItem("자동", 0)
         for n in range(1, config.MAX_DIAR_SPEAKERS + 1):
@@ -185,18 +202,25 @@ class DiarWindow(QDialog):
         self.cmb_n.setCurrentIndex(self.cmb_n.findData(opts["n_speakers"]))
         self.cmb_n.setToolTip("자동이면 목소리로 1~3명 중에서 정합니다. 4명 이상이거나 화자 수를 알면 지정하는 것이 더 정확합니다")
         self.cmb_n.currentIndexChanged.connect(self._save_opts)
-        bar.addWidget(self.cmb_n)
-        self.chk_stt = QCheckBox("분리 후 음성인식")
+        opt.addWidget(self.cmb_n)
+        opt.addStretch(1)
+        self.lbl_sum = QLabel(objectName="hint")
+        opt.addWidget(self.lbl_sum)
+        root.addLayout(opt)
+        # 4줄: 분리 후 자동 음성인식 + 대화록(Text) 저장 위치
+        sr = QHBoxLayout()
+        sr.setSpacing(8)
+        self.chk_stt = QCheckBox("분리 후 자동 음성인식")
         self.chk_stt.setChecked(opts["stt"])
         self.chk_stt.setToolTip("켜면 화자별 음성을 음성인식 서버로 보내 대화록을 만듭니다. 끄면 화자 구간과 화자별 WAV만 만듭니다")
         self.chk_stt.toggled.connect(self._save_opts)
-        bar.addWidget(self.chk_stt)
-        bar.addStretch(1)
-        root.addLayout(bar)
-        self.lbl_out = QLabel(objectName="hint")
-        self.lbl_out.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_out.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        root.addWidget(self.lbl_out)
+        self.lbl_txt = QLabel(objectName="hint")  # Text 저장 위치: … (저장 폴더 설정의 '화자분리 음성인식 Text')
+        self.lbl_txt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_txt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        sr.addWidget(self.chk_stt)
+        sr.addSpacing(8)
+        sr.addWidget(self.lbl_txt, 1)
+        root.addLayout(sr)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
@@ -205,9 +229,6 @@ class DiarWindow(QDialog):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(4)
-        self.lbl_folder = ElideLabel(objectName="paneSub", mode=Qt.TextElideMode.ElideMiddle)  # 긴 경로는 가운데를 …로
-        self.lbl_folder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lv.addWidget(self.lbl_folder)
         self.ed_search = QLineEdit(placeholderText="파일 이름 검색")
         self.ed_search.textChanged.connect(self._filter)
         lv.addWidget(self.ed_search)
@@ -216,16 +237,6 @@ class DiarWindow(QDialog):
         self.list.currentRowChanged.connect(self._row_picked)
         self.list.itemChanged.connect(self._item_changed)
         lv.addWidget(self.list, 1)
-        sel = QHBoxLayout()
-        self.btn_all = QPushButton("전체 선택")
-        self.btn_all.clicked.connect(self.check_all)
-        self.btn_none = QPushButton("전체 해제")
-        self.btn_none.clicked.connect(self.check_none)
-        sel.addWidget(self.btn_all)
-        sel.addWidget(self.btn_none)
-        lv.addLayout(sel)
-        self.lbl_sum = QLabel(objectName="hint")
-        lv.addWidget(self.lbl_sum)
         split.addWidget(left)
         # 오른쪽: 파형·화자띠·재생·화자·탭
         right = QWidget()
@@ -318,7 +329,7 @@ class DiarWindow(QDialog):
         for b in self.findChildren(QPushButton):
             b.setAutoDefault(False)
         self.sc_run = QShortcut(QKeySequence("F5"), self)
-        self.sc_run.activated.connect(self.run_current)
+        self.sc_run.activated.connect(self.run_checked)
         self.sc_play = QShortcut(QKeySequence("Space"), self)
         self.sc_play.activated.connect(self.toggle_play)
 
@@ -347,9 +358,12 @@ class DiarWindow(QDialog):
         self.lbl_folder.setText(self.folder or "(폴더 없음)")
         self.lbl_folder.setToolTip(self.folder)
         wav, txt = self._dirs()
-        self.lbl_out.setText(f"화자별 음성: {wav or '-'}   ·   대화록: {txt or '-'}")
-        self.lbl_out.setToolTip(f"저장 폴더 설정(파일 › 저장 폴더 설정)의 '{paths.FOLDER_LABELS['diar_wav']}', "
-                                f"'{paths.FOLDER_LABELS['diar_txt']}'에서 바꿉니다. 폴더가 없으면 저장할 때 만듭니다")
+        f = self.main.folders
+        for lbl, head, d, key in ((self.lbl_out, "저장 위치", wav, "diar_wav"), (self.lbl_txt, "Text 저장 위치", txt, "diar_txt")):
+            shown = str(d) if d is not None else "-"
+            lbl.setText(f"{head}: {shown}" + (" (기본값)" if d is not None and not getattr(f, key).strip() else ""))
+            lbl.setToolTip(f"{shown}\n저장 폴더 설정(파일 › 저장 폴더 설정)의 '{paths.FOLDER_LABELS[key]}'에서 바꿉니다. "
+                           "폴더가 없으면 저장할 때 만듭니다")
         self.files = paths.list_diar_sources(self.folder) if self.folder else []
         # 결과 파일 이름의 바탕이 겹치는 파일(x.mp3와 x.mp3.wav): 앞 파일만 처리한다 (P4 dm-7, 음성 변환 창과 같은 방식)
         self.conflict, seen = {}, {}
@@ -368,7 +382,7 @@ class DiarWindow(QDialog):
         elif not self.files:
             self.message("이 폴더에 wav·mp3·m4a 파일이 없습니다.")
         else:
-            self.message("파일을 고르고 [화자 분리 실행](F5)을 누르세요. 여러 파일은 체크한 뒤 [체크한 파일 일괄 처리].")
+            self.message("분리할 파일을 체크하고(여럿이면 [전체 선택]) [▶ 분리](F5)를 누르세요.")
         # 다시 열 때 이전 파일 번호가 남아 있으면 같은 번호(0)를 골라도 새 파일을 불러오지 않는다 (P4 DM-3)
         self.cur = -1
         self.dirty = False
@@ -530,7 +544,7 @@ class DiarWindow(QDialog):
         self.txt.setPlainText(text or "")
         self.txt.blockSignals(False)
         if meta and text is None:
-            self.txt.setPlaceholderText("화자 분리만 했습니다(음성인식 안 함). [분리 후 음성인식]을 켜고 다시 실행하면 대화록을 만듭니다.")
+            self.txt.setPlaceholderText("화자 분리만 했습니다(음성인식 안 함). [분리 후 자동 음성인식]을 켜고 다시 실행하면 대화록을 만듭니다.")
         else:
             self.txt.setPlaceholderText("화자 분리를 실행하면 대화록이 여기에 보입니다. 줄을 누르면 그 시각으로 이동합니다.")
         self.cmb_play.clear()
@@ -660,8 +674,11 @@ class DiarWindow(QDialog):
             self._play_from(t)
 
     def _on_seek(self, t):
+        """파형을 눌러 재생 위치를 옮김. 재생 중이면 누른 자리부터 이어서 재생한다(화자띠·대화록을 누를 때와 같다)."""
         self.band.set_playhead(t)
         self.lbl_pos.setText(clock(t))
+        if self.player.is_playing():
+            self._play_from(t)
 
     def _on_band_click(self, t):
         i = next((k for k, s in enumerate(self.segs) if s.start <= t < s.end), None)
@@ -729,20 +746,16 @@ class DiarWindow(QDialog):
             return (None, None), ""
         got, err = self.main._stt_config()
         if not got:
-            return None, f"{err} 화자 분리만 하려면 [분리 후 음성인식]을 끄세요."
+            return None, f"{err} 화자 분리만 하려면 [분리 후 자동 음성인식]을 끄세요."
         return got, ""
 
-    def run_current(self):
-        if self.busy or not 0 <= self.cur < len(self.files):
-            return
-        self._start([self.cur])
-
     def run_checked(self):
+        """[▶ 분리](F5): 체크한 파일을 차례로 처리한다."""
         if self.busy:
             return
         rows = self.checked_rows()
         if not rows:
-            self.message("일괄 처리할 파일을 체크하세요.", error=True)
+            self.message("분리할 파일을 체크하세요.", error=True)
             return
         self._start(rows)
 
@@ -790,6 +803,8 @@ class DiarWindow(QDialog):
         self.stop_play()
         self.worker = w
         self.total, self.done_n = len(rows), 0
+        # 이번 작업에서 실제로 거치는 단계만 1/N…N/N으로 센다: 다시 만들기는 분리 단계가 없고, 음성인식을 끄면 인식 단계가 없다
+        self._steps = [1] + ([] if w.redo else [2]) + [3] + ([4] if w.do_stt else [])
         self.results = {"ok": [], "failed": [], "stopped": False}
         for i in rows:
             self.state[self.files[i]] = "queued"
@@ -822,9 +837,15 @@ class DiarWindow(QDialog):
         if w is not self.worker:
             return
         name = self.files[idx].name
-        s = min(step, 4)
-        detail = f" · {msg}" if msg and msg != STEPS.get(s) else ""  # 설계 10.5: "단계 2/4 화자 분리 · 화자 특징 추출"
-        self.lbl_step.setText(f"{self.done_n + 1} / {self.total} · {name} · 단계 {s}/4 {STEPS.get(s, '')}{detail}")
+        steps = getattr(self, "_steps", [1, 2, 3, 4])
+        n = len(steps)
+        if step >= 5:  # 파일 하나 끝: 마지막 단계 번호에 '완료'
+            text = f"단계 {n}/{n} 완료"
+        else:
+            i = steps.index(step) + 1 if step in steps else min(step, n)
+            detail = f" · {msg}" if msg and msg not in (STEPS.get(step), "완료") else ""  # 설계 10.5: "단계 2/4 화자 분리 · 화자 특징 추출"
+            text = f"단계 {i}/{n} {STEPS.get(step, '')}{detail}"
+        self.lbl_step.setText(f"{self.done_n + 1} / {self.total} · {name} · {text}")
         # 파일마다 단계 가중치: 읽기 5%, 분리 55%, 저장 5%, 인식 35%
         base = {1: 0.0, 2: 0.05, 3: 0.60, 4: 0.65, 5: 1.0}[step]
         span = {1: 0.05, 2: 0.55, 3: 0.05, 4: 0.35, 5: 0.0}[step]
@@ -889,8 +910,7 @@ class DiarWindow(QDialog):
     def _update_controls(self):
         busy = self.busy
         has = 0 <= self.cur < len(self.files)
-        self.btn_run.setEnabled(not busy and has)
-        self.btn_batch.setEnabled(not busy and bool(self.checked_rows()))
+        self.btn_run.setEnabled(not busy and bool(self.checked_rows()))
         self.btn_stop.setEnabled(busy and not self.worker.cancelled)
         for b in (self.cmb_n, self.chk_stt, self.btn_all, self.btn_none):
             b.setEnabled(not busy)

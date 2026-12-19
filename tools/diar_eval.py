@@ -76,6 +76,7 @@ def main():
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--cluster", default="kmeans", help="화자 수가 정해졌을 때 군집 방식: kmeans | spectral | ahc")
     ap.add_argument("--level", type=float, nargs="*", default=[0.0], help="목소리 크기 점수 비중(여러 개면 차례로)")
+    ap.add_argument("--set", nargs="*", default=[], help="Params 값 바꾸기 (예: recheck=False recheck_margin=2)")
     a = ap.parse_args()
     if a.spk:
         from wavepro.audio import ivector
@@ -86,6 +87,12 @@ def main():
             params = diarize.Params(n_speakers=a.speakers, use_model=not a.no_model, use_spk_model=not a.no_spk,
                                     plda_threshold=thr, level_weight=lw,
                                     spk_cluster=a.cluster)
+            for kv in a.set:  # --set 이름=값
+                key, val = kv.split("=", 1)
+                cur = getattr(params, key)
+                setattr(params, key, val.lower() in ("1", "true") if isinstance(cur, bool) else type(cur)(val) if cur is not None else float(val))
+            if a.set:
+                print("설정:", " ".join(a.set), flush=True)
             print(f"--- 문턱 {thr} · 크기 비중 {lw}", flush=True)
             run_all(a, params)
 

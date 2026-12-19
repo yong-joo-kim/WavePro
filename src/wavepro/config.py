@@ -25,7 +25,7 @@ DEFAULT_MODEL = "model_v2"
 DEFAULT_MERGE = {"make_wav": True, "wav_channels": "mono", "agent_side": "tx"}
 # 음성 변환 옵션 기본값: 변환 후 자동 음성인식 끔 (FR-50)
 DEFAULT_CONVERT = {"auto_stt": False}
-# 화자 분리 옵션 기본값: 화자 수 자동(0), 분리 후 음성인식 켬
+# 화자 분리 옵션 기본값: 화자 수 자동(0), 분리 후 자동 음성인식 켬
 DEFAULT_DIAR = {"n_speakers": 0, "stt": True}
 MAX_DIAR_SPEAKERS = 6
 

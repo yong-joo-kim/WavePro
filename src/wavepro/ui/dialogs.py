@@ -325,7 +325,7 @@ MERGE_SHORTCUTS = [
 ]
 
 # 화자 분리 창 안의 단축키 (화면설계서 10.6, FR-21)
-DIAR_SHORTCUTS = [("F5", "화자 분리 실행 (고른 파일)"), ("Space", "재생 / 일시정지"), ("Esc", "창 닫기 (처리 중이면 확인)")]
+DIAR_SHORTCUTS = [("F5", "분리 (체크한 파일)"), ("Space", "재생 / 일시정지"), ("Esc", "창 닫기 (처리 중이면 확인)")]
 
 
 class HelpDialog(QDialog):

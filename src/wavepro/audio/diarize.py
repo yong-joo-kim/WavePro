@@ -66,6 +66,12 @@ class Params:
     seed: int = 0
     spk_cluster: str = "kmeans"  # 화자 수가 정해졌을 때 지문 군집 방식: kmeans | spectral | ahc (실제 통화 시험 31쌍 DER: kmeans 9.9%, ahc 30.7%)
     collect_count: bool = False  # 화자 수 판정 단서를 info['count_vec']에 남긴다(판정기 학습용)
+    # 짧은 말 다시 확인 (2026-12-19 사용자 보고: 쉼 없이 주고받는 통화에서 0.5초 안팎의 짧은 말이 앞뒤 화자에 묻힘)
+    recheck: bool = True
+    recheck_margin: float = 3.0  # 다른 화자 점수가 지금 화자보다 이만큼(PLDA) 높을 때만 바꾼다
+    recheck_min_s: float = 0.4   # 지문을 잴 수 있는 가장 짧은 조각
+    recheck_max_s: float = 2.5   # 이보다 긴 조각은 군집·재분할 결과를 믿는다
+    recheck_dip_db: float = 8.0  # 앞뒤보다 이만큼 작아지는 순간을 말 사이 경계 후보로 본다
 
 
 @dataclass
@@ -419,6 +425,114 @@ def level_loglik(level, labels, k, min_frames=100, min_sd=2.0):
     return out - out.max(1, keepdims=True)
 
 
+def _cut_points(e, speech, labels, dip_db, hop=HOP_S):
+    """말 사이 경계 후보(프레임 번호): 음량이 앞뒤(±0.5초)보다 dip_db 이상 잠깐 내려가는 곳 + 화자가 바뀌는 곳 + 음성 시작·끝."""
+    n = min(len(e), len(speech), len(labels))
+    es = uniform_filter1d(e[:n], 5)
+    from scipy.ndimage import maximum_filter1d, minimum_filter1d
+    around = maximum_filter1d(es, 101)
+    low = (es == minimum_filter1d(es, 31)) & (es < around - dip_db)
+    cuts = set(np.flatnonzero(low).tolist())
+    lab = np.where(speech[:n], labels[:n], -2)
+    cuts |= set((np.flatnonzero(np.diff(lab) != 0) + 1).tolist())
+    cuts |= {0, n}
+    return sorted(cuts)
+
+
+def recheck_short(labels, x, sp_idx, xs, wins, Y, spk, p, hop=HOP_S):
+    """짧은 말 다시 확인: 경계 후보로 자른 짧은 조각(recheck_min_s~recheck_max_s)마다 지문을 재서,
+    다른 화자의 '깨끗한 창'(한 화자가 90% 이상인 창)들과의 평균 PLDA 점수가 지금 화자보다 recheck_margin 넘게 높으면
+    그 화자로 바꾼다. 돌려줌: (새 프레임 라벨, 바꾼 조각 수)."""
+    labels = labels.copy()
+    k = int(labels.max()) + 1 if labels.size and labels.max() >= 0 else 0
+    if k < 2 or spk is None or len(wins) < 2:
+        return labels, 0
+    n = len(labels)
+    speech = labels >= 0
+    # 창(음성 프레임 번호 공간)의 화자: 한 화자가 90% 이상인 창만 기준으로 쓴다
+    win_spk = []
+    for s, e in wins:
+        lab = labels[sp_idx[s:e][sp_idx[s:e] < n]]
+        lab = lab[lab >= 0]
+        if len(lab) == 0:
+            win_spk.append(-1)
+            continue
+        c = np.bincount(lab, minlength=k)
+        win_spk.append(int(c.argmax()) if c.max() >= 0.9 * len(lab) else -1)
+    win_spk = np.array(win_spk)
+    if any((win_spk == c).sum() == 0 for c in range(k)):
+        return labels, 0
+    pos = np.full(n + 1, -1, int)  # 프레임 → 음성 프레임 번호
+    pos[sp_idx[sp_idx < n]] = np.arange(int((sp_idx < n).sum()))
+    cuts = _cut_points(F.log_energy(x), speech, labels, p.recheck_dip_db, hop)
+    lo, hi = int(p.recheck_min_s / hop), int(p.recheck_max_s / hop)
+    cand = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        fr = np.arange(a, b)
+        fr = fr[speech[a:b]]
+        if not lo <= len(fr) <= hi:
+            continue
+        cur = np.bincount(labels[fr], minlength=k).argmax()
+        si = pos[fr]
+        cand.append((fr, int(cur), int(si.min()), int(si.max()) + 1))
+    if not cand:
+        return labels, 0
+    # 1차: 조각 전체 지문으로 거른다. 다른 화자 쪽으로 기우는 조각만 촘촘히 훑는다(처리 시간 절약)
+    far_of = [np.array([we <= s0 - 20 or ws >= e0 + 20 for ws, we in wins]) for _, _, s0, e0 in cand]
+    yw = spk.embed_windows(xs, [(s0, e0) for _, _, s0, e0 in cand])
+    sw = spk.back.score_matrix(np.vstack([yw, Y]))[:len(cand), len(cand):]
+    keep = []
+    for i, (fr, cur, s0, e0) in enumerate(cand):
+        far = far_of[i]
+        if not all(((win_spk == c) & far).any() for c in range(k)):
+            continue
+        m = [sw[i, (win_spk == c) & far].mean() for c in range(k)]
+        if max(m) - m[cur] > 0.5 * p.recheck_margin:
+            keep.append(i)
+    cand = [cand[i] for i in keep]
+    far_of = [far_of[i] for i in keep]
+    if not cand:
+        return labels, 0
+    # 2차: 조각 안을 0.5초 창·0.1초 간격으로 훑어(조각이 짧으면 조각 하나) 프레임마다 '다른 화자 - 지금 화자' 점수 차를 구한다
+    sub_len, step = int(0.5 / hop), int(0.1 / hop)
+    subs, owner = [], []
+    for i, (fr, cur, s0, e0) in enumerate(cand):
+        if e0 - s0 <= sub_len:
+            subs.append((s0, e0)); owner.append(i)
+            continue
+        for st in range(s0, e0 - sub_len + 1, step):
+            subs.append((st, st + sub_len)); owner.append(i)
+        if subs[-1][1] < e0:
+            subs.append((e0 - sub_len, e0)); owner.append(i)
+    yc = spk.embed_windows(xs, subs)
+    sc = spk.back.score_matrix(np.vstack([yc, Y]))[:len(subs), len(subs):]
+    changed = 0
+    min_run = int(0.3 / hop)
+    for i, (fr, cur, s0, e0) in enumerate(cand):
+        far = far_of[i]  # 조각과 겹치지 않는 창만
+        cnt = np.zeros(e0 - s0)
+        acc = np.zeros((e0 - s0, k))
+        for j in np.flatnonzero(np.array(owner) == i):
+            m = np.array([sc[j, (win_spk == c) & far].mean() for c in range(k)])
+            a0, b0 = subs[j][0] - s0, subs[j][1] - s0
+            acc[a0:b0] += m
+            cnt[a0:b0] += 1
+        acc /= np.maximum(cnt, 1)[:, None]
+        best_c = acc.argmax(1)
+        gain = acc.max(1) - acc[:, cur]
+        flip = (best_c != cur) & (gain > p.recheck_margin)
+        # 0.3초 미만으로 뒤집힌 조각은 버린다
+        for ra, rb in V.to_segments(flip, 1.0):
+            ra, rb = int(ra), int(rb)
+            if rb - ra < min_run:
+                continue
+            c = int(np.bincount(best_c[ra:rb], minlength=k).argmax())
+            si = np.arange(s0 + ra, s0 + rb)
+            labels[sp_idx[si]] = c
+            changed += 1
+    return labels, changed
+
+
 def _spk_model():
     from . import ivector
     return ivector.default_model()
@@ -576,6 +690,20 @@ def _count_model():
     return CountModel.load() if COUNT_MODEL_PATH.exists() else None
 
 
+def _recheck(res, x, sp_idx, xs, wins, Y, spk, p):
+    """recheck_short를 결과에 적용하고 구간을 다시 만든다(동시 발화의 두 번째 화자가 주 화자와 같아지면 지운다)."""
+    if not p.recheck or res.n_speakers < 2:
+        return res
+    labels, changed = recheck_short(res.labels, x, sp_idx, xs, wins, Y, spk, p)
+    res.info["recheck_changed"] = changed
+    if not changed:
+        return res
+    labels2 = res.labels2.copy() if res.labels2 is not None else np.full(len(labels), -1, int)
+    labels2[labels2 == labels] = -1
+    return Result(build_segments(labels, labels2, res.n_speakers), res.n_speakers, res.duration, res.speech, labels,
+                  res.info, labels2)
+
+
 def single_speaker(res):
     """모든 음성을 한 화자로 본 결과."""
     labels = np.where(res.labels >= 0, 0, -1)
@@ -659,13 +787,18 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
         cm = None if p.n_speakers else _count_model()
         if p.n_speakers or (cm is None and not p.collect_count):
             wl, k, cinfo = spk_cluster(p, S, Y, wins, p.n_speakers, thr, minf, rng)
-            return _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, report, stop)
+            out = _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, report, stop)
+            return _recheck(out, x, sp_idx, xs, wins, Y, spk, p)
         # 화자 수 자동: 2명·3명으로 각각 나눈 뒤 판정기로 1·2·3명 중 고른다
         heights = merge_heights(S)
         res = {}
-        for kk in (2, 3):
+        for kk, lo in ((2, 0.6), (3, 0.78)):
+            # 2명·3명 후보를 차례로 다듬는다: 진행값이 0.6~0.78, 0.78~0.96으로 이어지고 '완료'는 마지막에 한 번만 알린다
+            def sub(v, msg, lo=lo, kk=kk):
+                report(lo + 0.18 * (min(max(v, 0.6), 1.0) - 0.6) / 0.4, f"경계 다듬기 ({kk}명 후보)")
             wl, k, cinfo = spk_cluster(p, S, Y, wins, kk, thr, minf, rng)
-            res[kk] = _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, report, stop)
+            res[kk] = _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, sub, stop)
+        report(0.97, "화자 수 판정")
         vec = count_vector(res[2], res[3], heights, sp_idx, xs, x, f0, spk)
         if cm is not None:
             choice, prob = cm.predict(vec)
@@ -675,6 +808,8 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
         out = single_speaker(res[2]) if choice == 1 else res[choice]
         out.info["count_vec"] = vec
         out.info["count_prob"] = prob
+        out = _recheck(out, x, sp_idx, xs, wins, Y, spk, p)
+        report(1.0, "완료")
         return out
     cn = np.vstack([np.zeros((1, post.shape[1])), np.cumsum(post, 0)])
     cf = np.concatenate([np.zeros((1, post.shape[1], xs.shape[1])),

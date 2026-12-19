@@ -402,3 +402,50 @@ def test_model_path_also_drops_faint_far_sound(monkeypatch):
     assert len(vad.to_segments(probs[:, 1] > 0.5)) >= 2  # 모델은 작은 소리도 음성으로 본다
     res = diarize.diarize(x, RATE, diarize.Params(n_speakers=1, use_model=True))
     assert res.segments and all(s.end <= 2.7 for s in res.segments)
+
+
+
+class _SignSpk:
+    """가짜 화자 지문 모델: 특징 0번 값의 부호가 화자(+1 = A, -1 = B). 지문 = 창 평균, 점수 = 10 × 곱."""
+    threshold = 0.0
+
+    def embed_windows(self, feat, wins):
+        return np.array([[feat[s:e, 0].mean()] for s, e in wins])
+
+    class back:
+        @staticmethod
+        def score_matrix(y):
+            return 10.0 * (y @ y.T)
+
+
+def test_recheck_fixes_short_turn_swallowed_by_neighbor():
+    """짧은 말 다시 확인(2026-12-19 사용자 보고: 쉼 없이 주고받는 통화에서 0.6초 '알겠습니다'가 앞뒤 화자에 묻힘).
+    20초 내내 말하는 녹음에서 A가 말하던 중 B가 0.6초 끼어든 구간을 A로 잘못 붙인 결과를 주면,
+    재확인이 그 구간만 B로 되돌리고 나머지는 건드리지 않는다. 기준이 모자라거나 차이가 작으면 바꾸지 않는다."""
+    hop = diarize.HOP_S
+    n = 2000
+    truth = np.zeros(n, int)
+    truth[1000:] = 1
+    truth[600:660] = 1          # 6.0~6.6초 B의 짧은 말
+    feat = np.where(truth == 0, 1.0, -1.0)[:, None] + 0.05 * np.random.default_rng(0).standard_normal((n, 1))
+    labels = np.where(np.arange(n) < 1000, 0, 1)   # 재분할이 짧은 말을 A에 붙인 결과
+    # 음량: 말 사이 경계(6.0초·6.6초)에서 잠깐 작아진다
+    x = 0.1 * np.sin(np.arange(n * 80) * 0.3).astype(np.float32)
+    for t in (6.0, 6.6):
+        x[int(t * 8000) - 120:int(t * 8000) + 120] *= 0.01
+    sp_idx = np.arange(n)
+    wins = [(s, s + 150) for s in range(0, n - 150 + 1, 75)]
+    spk = _SignSpk()
+    Y = spk.embed_windows(feat, wins)
+    p = diarize.Params()
+    out, changed = diarize.recheck_short(labels, x, sp_idx, feat, wins, Y, spk, p)
+    assert changed == 1
+    assert (out[610:650] == 1).all()                          # 짧은 말이 B로 돌아온다
+    assert (out[:590] == 0).all() and (out[670:1000] == 0).all() and (out[1000:] == 1).all()  # 나머지 그대로
+    # 차이가 기준(recheck_margin)보다 작으면 바꾸지 않는다
+    same, changed = diarize.recheck_short(labels, x, sp_idx, 0.1 * feat, wins, spk.embed_windows(0.1 * feat, wins),
+                                          spk, p)
+    assert changed == 0 and (same == labels).all()
+    # 끄면 그대로
+    res = diarize.Result([], 2, n * hop, labels >= 0, labels, {}, np.full(n, -1))
+    assert diarize._recheck(res, x, sp_idx, feat, wins, Y, spk, diarize.Params(recheck=False)) is res

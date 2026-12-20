@@ -9,8 +9,9 @@ from wavepro.ui.theme import C
 
 COL_SAVE, COL_NO, COL_PLAY, COL_SPAN, COL_LEN, COL_STATE, COL_TEXT = range(7)
 HEADERS = ["저장", "번호", "재생", "구간", "길이", "상태", "문장 (눌러서 수정)"]
-WIDTHS = {COL_SAVE: 56, COL_NO: 56, COL_PLAY: 56, COL_SPAN: 170, COL_LEN: 72, COL_STATE: 150}
-FLAG_NAMES = {"short": "⚠ 짧음", "long": "⚠ 김"}
+WIDTHS = {COL_SAVE: 56, COL_NO: 56, COL_PLAY: 56, COL_SPAN: 170, COL_LEN: 72, COL_STATE: 190}
+# 길이 경고: 자동 분할 목표(4~15초)를 벗어난 구간. "김"처럼 줄이면 뜻을 알기 어려워 기준을 그대로 적는다 (2026-12-20 사용자 지적)
+FLAG_NAMES = {"short": "⚠ 4초 미만", "long": "⚠ 15초 초과"}
 
 
 def fmt_t(t):

@@ -236,9 +236,15 @@ def test_merge_options_config(tmp_path):
     assert config.DEFAULT["merge"] == {"make_wav": True, "wav_channels": "mono", **T}
 
 
+def test_list_sources_shows_merge_wav_when_pair_is_elsewhere(tmp_path):
+    """사용자 결정(2026-12-20): 병합 저장 폴더를 원본 음성 폴더로 열면 병합 파일도 작업할 음성으로 보여 준다."""
+    touch(tmp_path, "k.merge.wav", "j.merge.wav", "j_tx.wav")
+    assert [p.name for p in paths.list_sources(tmp_path)] == ["j_tx.wav", "k.merge.wav"]
+
+
 def test_list_sources_excludes_merge_wav(tmp_path):
-    touch(tmp_path, "k_rx.wav", "k_tx.wav", "k.merge.wav", "K.MERGE.WAV2", "a.part-1.wav")
-    assert [p.name for p in paths.list_sources(tmp_path)] == ["k_rx.wav", "k_tx.wav"]
+    touch(tmp_path, "k_rx.wav", "k_tx.wav", "k.merge.wav", "K.MERGE.WAV2", "a.wav", "a.part-1.wav")
+    assert [p.name for p in paths.list_sources(tmp_path)] == ["a.wav", "k_rx.wav", "k_tx.wav"]
 
 
 def test_old_config_without_merge_folders(tmp_path):

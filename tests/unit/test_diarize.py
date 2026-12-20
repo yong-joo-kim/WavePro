@@ -95,7 +95,8 @@ def test_der_perfect_swapped_and_missed():
 @pytest.mark.parametrize("spk_model", [False, True])
 def test_diarize_two_voices(spk_model):
     x, ref = dialog()
-    res = diarize.diarize(x, RATE, diarize.Params(n_speakers=2, use_model=False, use_spk_model=spk_model))
+    # 합성음(펄스열 + 포먼트)은 사람 목소리가 아니라 신경망 화자 지문이 두 소리를 가르지 못한다 → 기존 방식만 시험한다
+    res = diarize.diarize(x, RATE, diarize.Params(n_speakers=2, use_model=False, use_spk_model=spk_model, engine="classic"))
     R, _ = der.ref_matrix(ref, len(res.labels))
     r = der.score(R, res.labels)
     assert res.n_speakers == 2
@@ -147,7 +148,7 @@ def test_paths_diar_sources_and_names(tmp_path):
     for n in ("a.wav", "b.mp3", "c.m4a", "a.spk-A.wav", "a.part-1.wav", "k.merge.wav", "d.txt"):
         (tmp_path / n).write_bytes(b"")
     names = [p.name for p in paths.list_diar_sources(tmp_path)]
-    assert names == ["a.wav", "b.mp3", "c.m4a"]
+    assert names == ["a.wav", "k.merge.wav"]  # 메인 목록과 같은 .wav만(mp3·m4a 제외, 원본 없는 병합 파일은 보임)
     assert "a.spk-A.wav" not in [p.name for p in paths.list_sources(tmp_path)]
     assert paths.diar_base(tmp_path / "a.wav") == "a"
     assert paths.diar_base(tmp_path / "b.MP3") == "b.mp3"

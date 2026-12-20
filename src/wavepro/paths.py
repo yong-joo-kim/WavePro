@@ -25,7 +25,6 @@ PART_WAV_RE = re.compile(r"^(?P<base>.+)\.part-(?P<n>\d+)\.wav$", re.IGNORECASE)
 PART_TXT_RE = re.compile(r"^(?P<base>.+)\.stt-(?P<n>\d+)\.txt$", re.IGNORECASE)
 MERGE_WAV_RE = re.compile(r"^(?P<key>.+)\.merge\.wav$", re.IGNORECASE)
 SPK_WAV_RE = re.compile(r"^(?P<base>.+)\.spk-(?P<s>[A-Z])\.wav$", re.IGNORECASE)  # 화자 분리 결과
-DIAR_EXTS = (".wav", ".mp3", ".m4a")
 DEFAULT_SUBDIRS = {"full": "full-stt", "wav": "manual-part-wav", "part_txt": "manual-part-stt",
                    "auto_wav": "auto-part-wav", "auto_txt": "auto-part-stt",
                    "merge_wav": "merge-wav", "merge_txt": "merge-stt", "codec_wav": "codec-wav", "codec_txt": "codec-stt",
@@ -273,12 +272,31 @@ def next_number(folders, base):
 
 
 def list_sources(src):
-    """원본 폴더의 .wav (분할 파일·병합 파일 제외), 이름순 (FR-03, FR-46)."""
+    """원본 폴더의 .wav, 이름순 (FR-03, FR-46).
+
+    만든 파일(분할 `*.part-N.wav`, 화자 분리 결과 `*.spk-X.wav`, 병합 `*.merge.wav`)은 그 원본이 같은 폴더에
+    있을 때만 뺀다. 원본이 없는 폴더(분할·화자 분리·병합 저장 폴더를 원본 음성 폴더로 연 경우)에서는
+    그 파일들이 곧 작업할 음성이므로 보여 준다(2026-12-20 사용자 보고: 화자 분리 폴더를 열면 목록이 비어 음성인식·
+    자동분할을 할 수 없었다)."""
     src = Path(src)
     if not src.is_dir():
         return []
-    files = [p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".wav"
-             and not PART_WAV_RE.match(p.name) and not MERGE_WAV_RE.match(p.name) and not SPK_WAV_RE.match(p.name)]
+    entries = [p for p in src.iterdir() if p.is_file()]
+    names = {p.name.lower() for p in entries}
+
+    def made_here(name):
+        for regex in (PART_WAV_RE, SPK_WAV_RE):
+            m = regex.match(name)
+            if m:  # 원본: {원본이름}.wav, 또는 mp3·m4a에서 만든 화자 분리 결과는 {원본이름} 그대로(예: a.m4a)
+                base = m.group("base").lower()
+                return base + ".wav" in names or (regex is SPK_WAV_RE and base in names)
+        m = MERGE_WAV_RE.match(name)
+        if m:  # 병합 파일의 원본: {키}_rx.wav·{키}_tx.wav
+            key = m.group("key").lower()
+            return key + "_rx.wav" in names or key + "_tx.wav" in names
+        return False
+
+    files = [p for p in entries if p.suffix.lower() == ".wav" and not made_here(p.name)]
     return sorted(files, key=lambda p: p.name.lower())
 
 
@@ -466,13 +484,9 @@ def save_channel_result(folders, stem, text, words):
 
 # ================= 화자 분리 (v0.2.0) =================
 def list_diar_sources(src):
-    """화자 분리 대상: 원본 폴더의 .wav·.mp3·.m4a (분할·병합·화자 분리 결과 제외), 이름순."""
-    src = Path(src)
-    if not src.is_dir():
-        return []
-    files = [p for p in src.iterdir() if p.is_file() and p.suffix.lower() in DIAR_EXTS
-             and not PART_WAV_RE.match(p.name) and not MERGE_WAV_RE.match(p.name) and not SPK_WAV_RE.match(p.name)]
-    return sorted(files, key=lambda p: p.name.lower())
+    """화자 분리 대상: 메인 파일 목록과 같은 .wav (list_sources 규칙), 이름순.
+    mp3·m4a는 보여 주지 않는다 — [음성 변환]으로 .wav를 만든 뒤 쓴다 (2026-12-20 사용자 결정)."""
+    return list_sources(src)
 
 
 def diar_base(src_path):

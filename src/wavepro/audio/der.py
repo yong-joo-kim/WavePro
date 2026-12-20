@@ -80,3 +80,69 @@ def score(ref, hyp_labels, collar=0.25, skip_overlap=True, hop=HOP_S):
         correct += (ref[:, j] & (hyp == k)).sum()
     conf = np.minimum(nref, speech_h.astype(int)).sum() - correct
     return DerResult((miss + fa + conf) / total, miss / total, fa / total, conf / total, total * hop, mapping)
+
+
+def split_rate(ref, hyp_labels):
+    """같은 사람이 둘로 갈라진 정도: 정답 화자마다, 혼자 말하는 음성 프레임 중
+    가장 많이 받은 결과 화자 밖으로 간 비율. 반환 (전체 비율, [화자별 비율]).
+
+    결과가 음성 아님(-1)으로 둔 프레임은 세지 않는다(놓침은 DER이 따로 잰다).
+    두 사람이 한 결과 화자로 합쳐진 경우는 0으로 나오므로 DER 혼동과 함께 본다.
+    """
+    n = min(len(ref), len(hyp_labels))
+    ref, hyp = ref[:n], np.asarray(hyp_labels[:n])
+    solo = ref.sum(axis=1) == 1
+    per, tot, bad = [], 0, 0
+    for j in range(ref.shape[1]):
+        h = hyp[solo & ref[:, j]]
+        h = h[h >= 0]
+        if not len(h):
+            per.append(0.0)
+            continue
+        top = np.bincount(h).max()
+        per.append(1.0 - top / len(h))
+        tot += len(h)
+        bad += len(h) - top
+    return (bad / tot if tot else 0.0), per
+
+
+SHORT_BINS = ((0.3, 1.0), (1.0, 2.0), (2.0, 4.0), (4.0, 1e9))
+
+
+def utterance_accuracy(utts, names, ref, hyp_labels, mapping, hop=HOP_S, min_frames=10):
+    """발화 단위 정답률. utts: [(시작, 끝, 정답 화자 이름), ...], names: ref 열의 화자 이름,
+    mapping: score()의 결과 화자 → 정답 열 번호.
+
+    발화 안에서 그 화자 혼자 말하는 프레임만 보고, 결과가 음성으로 잡은 프레임의 과반이
+    그 화자에 대응한 결과 화자이면 맞음. 반환 [(길이, 맞음 여부)] (판정할 프레임이 부족하면 뺀다).
+    """
+    n = min(len(ref), len(hyp_labels))
+    ref, hyp = ref[:n], np.asarray(hyp_labels[:n])
+    col = {k: i for i, k in enumerate(names)}
+    inv = {}
+    for k, j in mapping.items():
+        inv[j] = k
+    solo = ref.sum(axis=1) == 1
+    out = []
+    for s, e, who in utts:
+        j = col.get(who)
+        if j is None:
+            continue
+        a, b = max(0, int(round(s / hop))), min(n, int(round(e / hop)))
+        sel = solo[a:b] & ref[a:b, j]
+        h = hyp[a:b][sel]
+        h = h[h >= 0]
+        if len(h) < min_frames:
+            continue
+        good = (h == inv[j]).sum() if j in inv else 0
+        out.append((float(e - s), bool(good * 2 > len(h))))
+    return out
+
+
+def bin_accuracy(rows, bins=SHORT_BINS):
+    """utterance_accuracy 결과를 길이 구간별 (구간, 맞은 수, 전체 수)로 묶는다."""
+    res = []
+    for lo, hi in bins:
+        sel = [ok for d, ok in rows if lo <= d < hi]
+        res.append(((lo, hi), sum(sel), len(sel)))
+    return res

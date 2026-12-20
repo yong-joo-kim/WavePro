@@ -85,6 +85,9 @@ class SpeakerModel:
         self.ext = IvectorExtractor(z["w"], z["mu"], z["var"], z["T"])
         self.back = Backend(z["iv_mean"], z["lda"], z["plda_mean"], z["Q"], z["P"], float(z["const"]))
         self.threshold = float(z["threshold"]) if "threshold" in z else 0.0
+        # 화자 사이·화자 안 공분산(지문 공간). 있으면 VB-HMM 재분할(diarize.vbx)에 쓴다
+        self.Sb = z["Sb"] if "Sb" in z else None
+        self.Sw = z["Sw"] if "Sw" in z else None
 
     @classmethod
     def load(cls, path=MODEL_PATH):

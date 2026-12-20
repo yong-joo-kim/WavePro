@@ -53,6 +53,21 @@ def test_base_with_glob_chars(tmp_path):
     assert paths.next_number(f, "a[1]") == 3
 
 
+def test_list_sources_shows_made_files_when_original_is_elsewhere(tmp_path):
+    """2026-12-20 사용자 보고: 화자 분리 저장 폴더(diar-wav)를 원본 음성 폴더로 열면 목록이 비어 음성인식·자동분할을 못 했다.
+    원본이 같은 폴더에 없으면 화자 분리 결과·분할 파일도 작업할 음성으로 보여 준다."""
+    d = tmp_path / "diar-wav"
+    d.mkdir()
+    for n in ["통화.m4a.spk-A.wav", "통화.m4a.spk-B.wav", "b.spk-A.wav", "c.part-1.wav", "k.merge.wav"]:
+        (d / n).write_bytes(b"")
+    assert [p.name for p in paths.list_sources(d)] == ["b.spk-A.wav", "c.part-1.wav", "k.merge.wav",
+                                                       "통화.m4a.spk-A.wav", "통화.m4a.spk-B.wav"]
+    # 원본이 같은 폴더에 있으면 지금처럼 뺀다(wav 원본, mp3·m4a 원본 모두)
+    for n in ["통화.m4a", "B.WAV", "c.wav", "K_rx.wav"]:
+        (d / n).write_bytes(b"")
+    assert [p.name for p in paths.list_sources(d)] == ["B.WAV", "c.wav", "K_rx.wav"]
+
+
 def test_list_sources_excludes_parts(tmp_path):
     for n in ["b.wav", "A.WAV", "a.part-1.wav", "x.txt"]:
         (tmp_path / n).write_bytes(b"")

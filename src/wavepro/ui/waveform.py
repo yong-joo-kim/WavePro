@@ -1,6 +1,6 @@
 """파형 보기 위젯 (FR-05, FR-07, FR-13).
 
-WaveformView: 진폭 눈금 + 파형 + 시간 눈금자. 끌어서 구간 선택, "시작"/"끝" 경계 끌기, 클릭으로 재생 위치, 휠로 확대.
+WaveformView: 진폭 눈금 + 파형 + 시간 눈금자. 끌어서 구간 선택, "시작"/"끝" 경계 끌기, 클릭으로 재생 위치. 확대·축소는 도구 단추·단축키(휠은 쓰지 않는다).
   자동 분할 띠는 현재 띠의 "시작"/"끝"을 끌어 고친다(이웃 띠와 겹치지 않게).
 OverviewBar: 파일 전체 미니 파형과 현재 보기 범위. 클릭·끌기로 보기 위치 이동.
 """
@@ -361,10 +361,8 @@ class WaveformView(QWidget):
         self._drag = None
 
     def wheelEvent(self, e):
-        if self.mono is None:
-            return
-        k = 0.7 if e.angleDelta().y() > 0 else 1 / 0.7
-        self.zoom_at(self.t_of(e.position().x()), k)
+        """휠로는 확대·축소하지 않는다(사용자 결정 2026-12-20). 확대·축소는 도구 단추 [＋]·[－]나 Shift+↑/↓로 한다."""
+        e.ignore()
 
 
 class OverviewBar(QWidget):

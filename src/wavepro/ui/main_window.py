@@ -20,6 +20,7 @@ from wavepro.audio.autosplit import Seg
 from wavepro.paths import Folders
 from wavepro.stt import client
 from wavepro.ui import convert_window, diar_window, merge_window
+from wavepro.ui.blink import blinker
 from wavepro.ui.dialogs import FolderDialog, HelpDialog, SettingsDialog, pick_folder
 from wavepro.ui.player import Player
 from wavepro.ui.segments import SegmentTable, fmt_t
@@ -76,6 +77,7 @@ def set_badge(label, kind, text):
     """배지: 색과 함께 기호를 붙여 상태를 표시한다 (NFR-06)."""
     sym = {"ok": "✓ ", "warn": "● ", "edit": "✎ ", "err": "✕ "}.get(kind, "")
     label.setText(sym + text)
+    blinker().set(label, "인식 중" in text)  # 인식 중에는 깜박여서 일하는 중임을 알린다 (2026-12-20 사용자 요청)
     label.setProperty("badge", kind)
     label.style().unpolish(label)
     label.style().polish(label)
@@ -437,12 +439,14 @@ class MainWindow(QMainWindow):
         self.lbl_len = QLabel("길이 -")
         fh.addWidget(self.lbl_len)
         fh.addStretch(1)
-        hint = QLabel("끌어서 구간 선택 · 노란 경계선을 끌어 미세 조정 · 휠로 확대/축소")
-        hint.setToolTip(hint.text())
-        hint.setMinimumWidth(0)  # 좁은 화면에서는 안내 글이 줄어들고 입력칸이 자리를 차지한다 (C-7)
-        hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        fh.addWidget(hint, 1)
         v.addWidget(foot)
+        # 안내 글은 따로 한 줄로 둔다: 같은 줄에 두면 길이 경고("30초 초과")가 길어질 때 "끌어"만 남고 잘렸다
+        # (2026-12-20 사용자 보고). 그래도 좁으면 줄을 바꿔 모두 보인다
+        self.sel_hint = QLabel("파형을 끌어서 구간 선택 · 노란 경계선을 끌어 미세 조정 · 확대/축소는 위 [＋]·[－] 단추(Shift+↑/↓)", objectName="hint")
+        self.sel_hint.setWordWrap(True)
+        self.sel_hint.setToolTip(self.sel_hint.text())
+        self.sel_hint.setContentsMargins(8, 0, 8, 4)
+        v.addWidget(self.sel_hint)
         return f
 
     def _spin(self):
@@ -850,7 +854,7 @@ class MainWindow(QMainWindow):
         self.cfg["folders"] = asdict(folders)
         self._save_cfg()
         self._scan_sources(folders)
-        self.drawer_dir.setText(folders.src)
+        self.drawer_dir.setText(self.folders.src)
         self._fill_list()
         self.cur = -1
         if not self.sources:
@@ -867,6 +871,7 @@ class MainWindow(QMainWindow):
         """원본 폴더의 .wav 목록과 헤더 정보·생성 쌍 수·병합 표시를 다시 읽는다."""
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            # 지정한 원본 음성 폴더 안의 .wav만 대상이다(다른 폴더를 대신 보여 주지 않는다 — 2026-12-20 사용자 결정)
             self.sources = paths.list_sources(folders.src)
             self.infos = {}
             for p in self.sources:  # 헤더만 읽는다 (NFR-03)
@@ -1297,6 +1302,8 @@ class MainWindow(QMainWindow):
         self.src_worker = self._start_stt(convert.to_stt_pcm(x, self.audio.rate), (stt, got[1]), "src")
         self._recog_text("인식 중지")
         set_badge(self.src_badge, "warn", "인식 중…")
+        if self.auto_mode:
+            self._auto_refresh()
         self.src_prog.setValue(0)
         self.src_text.setReadOnly(True)  # 인식 중 입력한 내용이 결과로 덮이지 않게 (m-3)
 
@@ -1383,7 +1390,14 @@ class MainWindow(QMainWindow):
         if self.audio is None:
             return
         sel = self.wave.sel
-        if not sel or not segment.selection_ok(*sel):
+        if not sel:  # 구간을 고르지 않음: 30초 이하 파일은 전체, 더 길면 고르는 방법을 알린다
+            dur = self.audio.duration
+            if not segment.selection_ok(0.0, dur):
+                self.message(f"① 원본 파형에서 마우스로 끌어 {segment.MAX_SEG_S:.0f}초 이하 구간을 고른 뒤 [학습용 파일 생성하기]를 누르세요. "
+                             f"(이 파일은 {dur:.1f}초라 전체를 한 번에 만들 수 없습니다)", error=True)
+                return
+            sel = (0.0, dur)
+        if not segment.selection_ok(*sel):
             self.message("0.05초 이상 30초 이하의 구간을 선택하세요.", error=True)
             return
         if self._creating:
@@ -1880,7 +1894,7 @@ class MainWindow(QMainWindow):
 
     # ================= 화자 분리 (v0.2.0) =================
     def open_diar(self):
-        """[화자 분리](F9): 원본 음성 폴더의 wav·mp3·m4a를 화자별로 나누는 창을 연다."""
+        """[화자 분리](F9): 메인 파일 목록과 같은 .wav를 화자별로 나누는 창을 연다."""
         if self.auto_mode or any(d is not None and d.isVisible() for d in (self.merge_dlg, self.convert_dlg, self.diar_dlg)):
             return
         if self.src_worker is not None:
@@ -2067,7 +2081,9 @@ class MainWindow(QMainWindow):
             self.auto_empty.setText("[음성인식 실행]을 누르면 인식이 끝난 뒤 구간을 자동으로 나눕니다")
         else:
             self.auto_empty.setText("[자동 분할 실행]을 누르면 4~15초 구간으로 나눕니다")
-        if busy:
+        if self.src_worker is not None:  # 진행 막대가 다 찬 뒤에도 서버 응답을 기다리는 동안 계속 알린다
+            set_badge(self.auto_badge, "warn", "음성인식 중…")
+        elif busy:
             set_badge(self.auto_badge, "warn", "저장 중…" if self._auto_saving else "소리 준비 중…")
         elif self._auto_stale():
             set_badge(self.auto_badge, "warn", "구간은 이전 인식 결과 기준 · 새로 나누려면 [자동 분할 실행]")
@@ -2555,12 +2571,16 @@ class MainWindow(QMainWindow):
             self.lbl_txt_path.setText(f"사용자 분할 음성인식 Text: {self._dir_note('part_txt')}")
 
     def _update_controls(self):
-        ok = self.audio is not None and bool(self.wave.sel) and segment.selection_ok(*self.wave.sel) and not self._creating
+        # 구간을 고르지 않았을 때도 누를 수 있다: 30초 이하 파일은 전체로 만들고, 더 길면 구간을 고르라고 안내한다
+        # (2026-12-20 사용자 보고: 음성인식 뒤 버튼이 꺼져 있어 학습용 파일을 만들 수 없었다). 30초 넘는 선택은 그대로 막는다 (FR-08)
+        sel_ok = segment.selection_ok(*self.wave.sel) if self.wave.sel else True
+        ok = self.audio is not None and sel_ok and not self._creating
         self.btn_create.setEnabled(ok)
         self.act_create.setEnabled(ok)
         over = self.wave.sel and (self.wave.sel[1] - self.wave.sel[0]) > segment.MAX_SEG_S
         self.btn_create.setToolTip("선택 구간이 30초를 넘습니다. 구간을 줄여 주세요." if over
-                                   else "선택 구간(30초 이내)으로 학습용 Wave/Text 생성 (Ctrl+Enter)")
+                                   else "선택 구간(30초 이내)으로 학습용 Wave/Text 생성 (Ctrl+Enter)" if self.wave.sel
+                                   else "① 파형에서 구간을 끌어 고른 뒤 누르세요. 30초 이하 파일은 고르지 않으면 전체로 만듭니다 (Ctrl+Enter)")
         has = self.audio is not None
         for b in (self.btn_prev, self.btn_next):
             b.setEnabled(len(self.sources) > 1)

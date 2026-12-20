@@ -19,6 +19,7 @@ from wavepro import config, paths
 from wavepro.audio import merge, wavio
 from wavepro.audio.merge import ROLE_NAME, ROLES
 from wavepro.stt import dialog
+from wavepro.ui.blink import blinker
 from wavepro.ui.dialogs import HelpDialog
 from wavepro.ui.player import Player
 from wavepro.ui.theme import C, SPEAKER_COLOR, SPEAKER_TEXT, WAVE
@@ -407,6 +408,7 @@ class MergeWindow(QDialog):
         foot = QHBoxLayout()
         self.lbl_step = QLabel()
         self.lbl_step.setStyleSheet("font-weight:700;")
+        blinker().watch(self.lbl_step, self._working)  # 병합·인식 중에는 단계 글자를 깜박인다 (2026-12-20 사용자 요청)
         self.msg = QLabel(objectName="hint")
         self.msg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_close = QPushButton("닫기")
@@ -651,7 +653,7 @@ class MergeWindow(QDialog):
         self.lbl_src.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         v.addWidget(self.lbl_src)
         flt = QHBoxLayout()
-        self.search = QLineEdit(placeholderText="키 검색")
+        self.search = QLineEdit(placeholderText="원본이름 검색")
         self.search.textChanged.connect(self._filter)
         self.flt_state = QComboBox()
         self.flt_state.addItems(FILTERS)
@@ -826,6 +828,9 @@ class MergeWindow(QDialog):
             self._sc[key] = sc
 
     # ================= 열기·쌍 목록 =================
+    def _working(self):
+        return self.job is not None
+
     def open_for(self, prefer_key=None):
         """메인 창이 부른다: 원본 폴더의 쌍을 다시 읽고, prefer_key(D-08) → 마지막 쌍 → 첫 쌍 순으로 고른 뒤 모달로 연다."""
         f = self.main.folders

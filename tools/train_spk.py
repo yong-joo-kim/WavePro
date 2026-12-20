@@ -265,6 +265,29 @@ def cmd_backend(a):
     log(f"저장 {a.out} ({time.perf_counter() - t0:.0f}초)")
 
 
+def cmd_plda_cov(a):
+    """설치된 모델의 지문 공간(LDA·길이 정규화 뒤)에서 화자 사이·화자 안 공분산(Sb, Sw)을 재서 모델에 덧붙인다.
+    기존 값(Q·P 등)은 바꾸지 않는다. 화자 분리의 VB-HMM 재분할(diarize.vbx)이 쓴다."""
+    rng = np.random.default_rng(2)
+    t0 = time.perf_counter()
+    model = IV.SpeakerModel.load(a.model)
+    data = load_feats(a.limit)
+    for f in sorted(REAL_DIR.glob("*.npz")):
+        z = np.load(f)
+        data.append((z["feat"].astype(np.float64), z["lab"].astype(int), list(z["speakers"])))
+    N, Fc, y = collect_stats(model.ext, data, WIN, SHIFT, 50, max_per_dialog=a.per_dialog, rng=rng)
+    iv = np.vstack([model.ext.extract(N[s:s + 4000], Fc[s:s + 4000].astype(np.float64)) for s in range(0, len(N), 4000)])
+    Y = model.back.project(iv)
+    _, Sb, Sw = plda_cov(Y, y)
+    with np.load(a.model) as z:
+        base = {k: z[k] for k in z.files}
+    base.update(Sb=Sb.astype(np.float32), Sw=Sw.astype(np.float32))
+    np.savez_compressed(a.out or a.model, **base)
+    ev = np.linalg.eigvalsh(np.linalg.solve(Sw, Sb))
+    print(f"창 {len(Y)}개, 화자 {len(set(y))}명, 사이/안 분산비 최대 {ev.max():.2f} 중앙 {np.median(ev):.3f} "
+          f"→ {a.out or a.model} ({time.perf_counter() - t0:.0f}초)", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -293,8 +316,14 @@ def main():
     b.add_argument("--real", type=int, default=400, help="실제 통화마다 창 수")
     b.add_argument("--lda", type=int, default=50)
     b.add_argument("--out", required=True)
+    c = sub.add_parser("plda-cov")
+    c.add_argument("--model", default=str(IV.MODEL_PATH))
+    c.add_argument("--limit", type=int, default=None)
+    c.add_argument("--per-dialog", type=int, default=80)
+    c.add_argument("--out", default=None, help="저장 경로(기본: --model에 덮어씀)")
     a = ap.parse_args()
-    {"feat": cmd_feat, "train": cmd_train, "realfeat": cmd_realfeat, "backend": cmd_backend}[a.cmd](a)
+    {"feat": cmd_feat, "train": cmd_train, "realfeat": cmd_realfeat, "backend": cmd_backend,
+     "plda-cov": cmd_plda_cov}[a.cmd](a)
 
 
 if __name__ == "__main__":

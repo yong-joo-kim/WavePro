@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QHBoxLayou
 from wavepro import config, paths
 from wavepro.audio import transcode
 from wavepro.ui import merge_window
+from wavepro.ui.blink import blinker
 from wavepro.ui.theme import C
 from wavepro.ui.workers import ConvertWorker, TaskWorker, read_stt_pcm
 
@@ -198,6 +199,7 @@ class ConvertWindow(QDialog):
         foot = QHBoxLayout()
         self.lbl_step = QLabel()
         self.lbl_step.setStyleSheet("font-weight:700;")
+        blinker().watch(self.lbl_step, lambda: self.worker is not None or self.stt_worker is not None)  # 변환·인식 중에는 단계 글자를 깜박인다 (2026-12-20 사용자 요청)
         self.msg = QLabel(objectName="hint")
         self.msg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_close = QPushButton("닫기")

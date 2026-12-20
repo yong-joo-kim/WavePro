@@ -103,7 +103,7 @@ def test_split_after_recognition(auto, qtbot):
     assert s[0].selected and s[0].flag == ""
     assert s[1].flag == "short" and not s[1].selected and s[1].text == "네"
     assert auto.seg_table.rowCount() == 2 and auto.auto_stack.currentIndex() == 1
-    assert "⚠ 짧음" in auto.seg_table.item(1, segments.COL_STATE).text()
+    assert "⚠ 4초 미만" in auto.seg_table.item(1, segments.COL_STATE).text()
     assert auto.seg_table.item(0, segments.COL_SAVE).checkState() == Qt.CheckState.Checked
     assert auto.seg_table.item(1, segments.COL_SAVE).checkState() == Qt.CheckState.Unchecked
     assert [b[2] for b in auto.auto_wave.bands] == ["✓1", "⚠2"]

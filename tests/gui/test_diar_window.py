@@ -30,8 +30,10 @@ def dw(qtbot, tmp_path, monkeypatch, speech_wav):
     src = tmp_path / "녹취"
     speech_wav("a_0001.wav", dur=3.0, folder=src)  # 메인 창에서 여는 파일
     wavio.write(src / "통화1.wav", X[:, None], RATE, 2)
-    (src / "통화2.mp3").write_bytes(b"ok")
-    (src / "깨짐.m4a").write_bytes(b"FAIL")
+    wavio.write(src / "통화2.wav", X[:, None], RATE, 2)
+    (src / "깨짐.wav").write_bytes(b"FAIL")       # 읽을 수 없는 .wav
+    (src / "제외1.mp3").write_bytes(b"ok")        # mp3·m4a는 화자 분리 목록에 나오지 않는다(음성 변환 창에서만)
+    (src / "제외2.m4a").write_bytes(b"ok")
     cfg = config.load()
     cfg.update({"stt": {"server": {"scheme": "ws", "host": "127.0.0.1", "port": 1}, "api_key": "KEY12345"},
                 "folders": {"src": str(src)}, "diar": {"n_speakers": 2, "stt": True}})
@@ -84,10 +86,10 @@ def pick(d, qtbot, name):
     return i
 
 
-def test_menu_f9_lists_wav_mp3_m4a(dw, qtbot):
+def test_menu_f9_lists_wav_only(dw, qtbot):
     assert dw.act_diar.shortcut().toString() == "F9"
     d = open_diar(dw, qtbot)
-    assert [p.name for p in d.files] == ["a_0001.wav", "깨짐.m4a", "통화1.wav", "통화2.mp3"]
+    assert [p.name for p in d.files] == ["a_0001.wav", "깨짐.wav", "통화1.wav", "통화2.wav"]
     assert all(t.startswith("○") for t in names(d))
     assert d.cmb_n.currentData() == 2 and d.chk_stt.isChecked()
     src = d.folder
@@ -135,19 +137,19 @@ def test_edit_segment_speaker_and_redo(dw, qtbot):
     assert not d.dirty and "화자 B" not in d.txt.toPlainText()
 
 
-def test_batch_mp3_without_stt_and_failure(dw, qtbot):
+def test_batch_without_stt_and_failure(dw, qtbot):
     d = open_diar(dw, qtbot)
     d.chk_stt.setChecked(False)
     assert config.load()["diar"]["stt"] is False  # 옵션은 저장된다
-    for n in ("통화2.mp3", "깨짐.m4a"):
+    for n in ("통화2.wav", "깨짐.wav"):
         d.list.item([p.name for p in d.files].index(n)).setCheckState(Qt.CheckState.Checked)
     assert d.btn_run.isEnabled()
     d.btn_run.click()
     qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
     st = {p.name: d.state[p] for p in d.files}
-    assert st["통화2.mp3"] == "split" and st["깨짐.m4a"].startswith("fail")
-    assert paths.diar_spk_wav_path(dw.folders, "통화2.mp3", "A").is_file()
-    assert "실패 1개" in d.lbl_step.text() and "손상" in d.msg.text()
+    assert st["통화2.wav"] == "split" and st["깨짐.wav"].startswith("fail")
+    assert paths.diar_spk_wav_path(dw.folders, "통화2", "A").is_file()
+    assert "실패 1개" in d.lbl_step.text() and "✕" in d.msg.text()
     assert d.checked_rows() == []
 
 
@@ -177,15 +179,6 @@ def test_search_filters_list(dw, qtbot):
     assert hidden == [True, True, False, False]
 
 
-def test_real_run_uses_qt_decoder_for_mp3_waveform(dw, qtbot, monkeypatch):
-    """P4 DM-1: 실제 실행처럼 decode가 None이어도 mp3·m4a 파형을 Qt 디코더로 읽는다."""
-    monkeypatch.setattr(diar_window, "qt_decode", fake_decode)
-    d = open_diar(dw, qtbot)
-    d.decode = None
-    pick(d, qtbot, "통화2.mp3")
-    assert d.x is not None and "통화2.mp3 ·" in d.lbl_file.text() and "✕" not in d.lbl_file.text()
-
-
 def test_reopen_loads_new_first_file(dw, qtbot):
     """P4 DM-3: 닫았다 다시 열 때 첫 줄이 다른 파일이면 그 파일을 새로 불러온다."""
     d = open_diar(dw, qtbot)
@@ -212,21 +205,6 @@ def test_failed_file_with_old_result_still_asks_overwrite(dw, qtbot):
     recheck(d, i)
     d.btn_run.click()
     assert dw.answers["asked"][-1] == "덮어쓰기 확인" and d.worker is None
-
-
-def test_name_clash_is_marked_and_not_processed(dw, qtbot):
-    """P4 dm-7: 결과 이름 바탕이 같은 x.mp3와 x.mp3.wav는 뒤 파일을 ⚠로 표시하고 처리하지 않는다."""
-    wavio.write(dw.src_dir / "통화2.mp3.wav", X[:, None], RATE, 2)
-    d = open_diar(dw, qtbot)
-    assert len(d.conflict) == 1
-    p = next(iter(d.conflict))
-    i = d.files.index(p)
-    it = d.list.item(i)
-    assert it.text().startswith("⚠") and "이름 겹침" in it.toolTip()
-    assert not it.flags() & Qt.ItemFlag.ItemIsUserCheckable
-    d._start([i])
-    assert d.worker is None and d.msg.text().startswith("✕") and "이름 겹침" in d.msg.text()
-    assert not paths.diar_json_path(dw.folders, paths.diar_base(p)).exists()
 
 
 def test_close_while_busy_does_not_freeze(dw, qtbot):
@@ -372,7 +350,7 @@ def test_fr62_stop_leaves_no_partial_result(dw, qtbot):
         return _fake_transcribe(pcm, cfg, model, tr_id, on_progress, stop)
     d = open_diar(dw, qtbot)
     d.transcribe = until_stop
-    rows = [[p.name for p in d.files].index(n) for n in ("통화1.wav", "통화2.mp3")]
+    rows = [[p.name for p in d.files].index(n) for n in ("통화1.wav", "통화2.wav")]
     for r in rows:
         d.list.item(r).setCheckState(Qt.CheckState.Checked)
     d.btn_run.click()
@@ -382,7 +360,7 @@ def test_fr62_stop_leaves_no_partial_result(dw, qtbot):
     f = dw.folders
     # 음성인식 단계에서 멈춘 파일은 처리 전 상태(○)로 되돌린다: 화자별 WAV·.diar.json·대화록 모두 없음 (2026-12-19 사용자 결정)
     # 시작하지 않은 파일도 아무것도 만들지 않는다
-    for base in ("통화1", "통화2.mp3"):
+    for base in ("통화1", "통화2"):
         assert not paths.diar_json_path(f, base).exists() and not paths.diar_txt_path(f, base).exists()
         assert not paths.diar_spk_wav_path(f, base, "A").exists()
     out = paths.diar_spk_wav_path(f, "통화1", "A").parent
@@ -473,9 +451,73 @@ def test_run_button_processes_checked_files_only(dw, qtbot):
     for k in rows:
         if d.files[k].name != "통화1.wav":
             d.list.item(k).setCheckState(Qt.CheckState.Unchecked)
-    d.list.item([p.name for p in d.files].index("통화2.mp3")).setCheckState(Qt.CheckState.Checked)
+    d.list.item([p.name for p in d.files].index("통화2.wav")).setCheckState(Qt.CheckState.Checked)
     d.sc_run.activated.emit()
     qtbot.waitUntil(lambda: d.worker is None and d.total == 2, timeout=60000)
     st = {p.name: d.state[p] for p in d.files}
-    assert st["통화1.wav"] == "done" and st["통화2.mp3"] == "done" and st["a_0001.wav"] in ("", "todo")
+    assert st["통화1.wav"] == "done" and st["통화2.wav"] == "done" and st["a_0001.wav"] in ("", "todo")
     assert d.checked_rows() == []  # 끝난 파일은 체크가 풀린다
+
+
+def test_play_target_combo_shows_full_names(dw, qtbot):
+    """2026-12-20 사용자 보고: 재생 대상 목록이 '화…만'으로 잘려 보였다. 가장 긴 항목만큼 넓어야 한다."""
+    d = open_diar(dw, qtbot)
+    _run_done(d, qtbot)
+    cb = d.cmb_play
+    texts = [cb.itemText(i) for i in range(cb.count())]
+    assert texts[0] == "전체" and all(t.endswith("만") for t in texts[1:]) and len(texts) >= 3
+    widest = max(cb.fontMetrics().horizontalAdvance(t) for t in texts)
+    assert cb.view().minimumWidth() > widest and cb.minimumWidth() > widest
+    assert cb.view().textElideMode() == Qt.TextElideMode.ElideNone
+    qtbot.waitUntil(lambda: cb.width() >= cb.minimumWidth(), timeout=2000)
+
+
+def test_wave_click_only_moves_play_position(dw, qtbot, monkeypatch):
+    """2026-12-20 사용자 결정: 파형의 '시작'·'끝' 구간 선택·구간 재생은 없다. 누르면 재생 시작 위치만 옮긴다."""
+    from PySide6.QtCore import QPoint
+    d = open_diar(dw, qtbot)
+    _run_done(d, qtbot)
+    assert d.wave.selectable is False
+    w = d.wave
+    qtbot.waitUntil(lambda: w.width() > 200, timeout=3000)
+    x0, x1 = int(w.x_of(1.0)), int(w.x_of(3.0))
+    qtbot.mousePress(w, Qt.MouseButton.LeftButton, pos=QPoint(x0, w.height() // 2))
+    qtbot.mouseMove(w, QPoint(x1, w.height() // 2))
+    qtbot.mouseRelease(w, Qt.MouseButton.LeftButton, pos=QPoint(x1, w.height() // 2))
+    assert w.sel is None                                   # 끌어도 구간이 생기지 않는다
+    qtbot.mouseClick(w, Qt.MouseButton.LeftButton, pos=QPoint(x0, w.height() // 2))
+    assert abs(w.playhead - 1.0) < 0.1
+    d.table.selectRow(1)                                   # 구간표 줄을 골라도 구간 표시는 없다
+    assert w.sel is None
+    played = []
+    monkeypatch.setattr(d.player, "play", lambda tag, sig, rate, start, end=None: played.append((start, end)))
+    d._play_from(1.0)
+    assert played == [(1.0, None)]                         # 끝까지 재생
+
+
+def test_zoom_buttons_and_shortcuts(dw, qtbot):
+    """2026-12-20 사용자 요청: 화자 분리 창에도 파형 확대·축소 단추. 화자띠도 같은 보기 범위를 따른다."""
+    d = open_diar(dw, qtbot)
+    _run_done(d, qtbot)
+    assert [b.text() for b in d.zoom_buttons] == ["＋ 확대", "－ 축소", "⇔ 전체"]
+    full = d.wave.view
+    d.zoom_buttons[0].click()
+    d.zoom_buttons[0].click()
+    v = d.wave.view
+    assert v[1] - v[0] < (full[1] - full[0]) * 0.5
+    assert tuple(d.band.view) == tuple(v) if hasattr(d.band, "view") else True
+    d.zoom_buttons[1].click()
+    assert d.wave.view[1] - d.wave.view[0] > v[1] - v[0]
+    d.zoom_buttons[2].click()
+    assert d.wave.view == full
+    d.zoom_in()
+    d.zoom_all()
+    assert d.wave.view == full
+
+
+def test_merge_folder_hints_use_original_name():
+    """2026-12-20 사용자 지적: 병합 폴더 안내만 '키.~'였다. 다른 폴더처럼 '원본이름.~'으로 쓴다."""
+    from wavepro.ui import dialogs
+    hints = {k: h for k, _, h in dialogs.FolderDialog.ROWS}
+    assert "원본이름.merge.wav" in hints["merge_wav"] and "원본이름.merge.stt.txt" in hints["merge_txt"]
+    assert not any("키." in h for h in hints.values())

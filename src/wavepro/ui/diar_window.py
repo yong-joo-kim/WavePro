@@ -1,6 +1,6 @@
 """화자 분리 창 (F9, 개발계획서_화자분리 4장).
 
-원본 음성 폴더의 wav·mp3·m4a를 목록으로 보여 주고, 고른 파일의 목소리를 화자 A·B…로 나눈다.
+메인 파일 목록과 같은 .wav를 목록으로 보여 주고(mp3·m4a는 음성 변환 창에서만 보인다), 고른 파일의 목소리를 화자 A·B…로 나눈다.
 - [▶ 분리](F5): 체크한 파일을 차례로 처리한다(음성 변환 창의 [▶ 변환]과 같은 방식, 2026-12-19 사용자 요청).
 - 화자별 WAV(원본과 같은 길이, 다른 화자 구간은 무음)를 '화자분리 음성 Wav' 폴더에, 대화록·화자 구간을
   '화자분리 음성인식 Text' 폴더에 저장한다(paths 참고). [분리 후 자동 음성인식]을 끄면 화자 구간과 화자별 WAV만 만든다.
@@ -22,6 +22,7 @@ from wavepro import config, diar_job, paths
 from wavepro.audio import diarize
 from wavepro.stt import diar_dialog
 from wavepro.ui import merge_window
+from wavepro.ui.blink import blinker
 from wavepro.ui.decoder import qt_decode
 from wavepro.ui.player import Player
 from wavepro.ui.theme import C, WAVE, ElideLabel
@@ -247,7 +248,9 @@ class DiarWindow(QDialog):
         self.lbl_file.setStyleSheet("font-weight:700;")
         self.lbl_file.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         rv.addWidget(self.lbl_file)
-        self.wave = WaveformView(self, selectable=True, mono_family=getattr(self.main, "mono_family", "Consolas"))
+        self.wave = WaveformView(self, selectable=False, mono_family=getattr(self.main, "mono_family", "Consolas"))
+        # 구간 선택("시작"·"끝")은 쓰지 않는다: 파형을 누르면 재생 시작 위치만 옮긴다 (2026-12-20 사용자 결정)
+        self.wave.setToolTip("파형을 누르면 그 위치부터 재생합니다.")
         self.wave.setMinimumHeight(120)
         self.wave.viewChanged.connect(self._on_view)
         self.wave.playheadMoved.connect(self._on_seek)
@@ -261,6 +264,10 @@ class DiarWindow(QDialog):
         play.addWidget(QLabel("재생"))
         self.cmb_play = QComboBox()
         self.cmb_play.setToolTip("전체 원본 또는 한 화자의 음성만 들을 수 있습니다")
+        # 항목 글자("화자 A만", 바꾼 이름)가 잘리지 않게 내용에 맞춰 넓힌다 (2026-12-20 사용자 보고: "화…만"으로 보임)
+        self.cmb_play.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cmb_play.setMinimumContentsLength(8)
+        self.cmb_play.view().setTextElideMode(Qt.TextElideMode.ElideNone)
         play.addWidget(self.cmb_play)
         self.btn_play = QPushButton("▶ 재생 / ❚❚")
         self.btn_play.setToolTip("재생 / 일시정지 (Space)")
@@ -272,6 +279,15 @@ class DiarWindow(QDialog):
         self.lbl_pos = QLabel()
         play.addWidget(self.lbl_pos)
         play.addStretch(1)
+        # 파형 확대·축소 단추 (2026-12-20 사용자 요청: 휠 확대를 뺀 뒤 이 창에는 확대할 방법이 없었다)
+        for text, slot, tip in (("＋ 확대", self.zoom_in, "파형 확대 (Shift+↑)"), ("－ 축소", self.zoom_out, "파형 축소 (Shift+↓)"),
+                                ("⇔ 전체", self.zoom_all, "전체 보기 (Shift+A)")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(slot)
+            play.addWidget(b)
+            self.zoom_buttons = getattr(self, "zoom_buttons", []) + [b]
         rv.addLayout(play)
         self.spk_row = QHBoxLayout()
         self.spk_row.setSpacing(6)
@@ -318,6 +334,7 @@ class DiarWindow(QDialog):
         foot = QHBoxLayout()
         self.lbl_step = QLabel()
         self.lbl_step.setStyleSheet("font-weight:700;")
+        blinker().watch(self.lbl_step, lambda: self.worker is not None)  # 분리·인식 중에는 단계 글자를 깜박인다 (2026-12-20 사용자 요청)
         self.msg = QLabel(objectName="hint")
         self.msg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_close = QPushButton("닫기")
@@ -332,10 +349,12 @@ class DiarWindow(QDialog):
         self.sc_run.activated.connect(self.run_checked)
         self.sc_play = QShortcut(QKeySequence("Space"), self)
         self.sc_play.activated.connect(self.toggle_play)
+        for key, slot in (("Shift+Up", self.zoom_in), ("Shift+Down", self.zoom_out), ("Shift+A", self.zoom_all)):
+            QShortcut(QKeySequence(key), self).activated.connect(slot)
 
     # ================= 열기·목록 =================
     def open_for(self, folder):
-        """메인 창이 부른다: 폴더의 wav·mp3·m4a를 읽고 모달로 연다."""
+        """메인 창이 부른다: 폴더의 .wav를 읽고 모달로 연다."""
         self.set_folder(folder)
         self._resize()
         self.open()
@@ -380,7 +399,7 @@ class DiarWindow(QDialog):
         if not self.folder or not Path(self.folder).is_dir():
             self.message("원본 음성 폴더가 없습니다. 파일 › 저장 폴더 설정에서 원본 음성 폴더를 지정하세요.", error=True)
         elif not self.files:
-            self.message("이 폴더에 wav·mp3·m4a 파일이 없습니다.")
+            self.message("이 폴더에 .wav 파일이 없습니다. mp3·m4a는 [음성 변환](F8)으로 .wav를 만든 뒤 쓰세요.")
         else:
             self.message("분리할 파일을 체크하고(여럿이면 [전체 선택]) [▶ 분리](F5)를 누르세요.")
         # 다시 열 때 이전 파일 번호가 남아 있으면 같은 번호(0)를 골라도 새 파일을 불러오지 않는다 (P4 DM-3)
@@ -551,6 +570,10 @@ class DiarWindow(QDialog):
         self.cmb_play.addItem("전체", -1)
         for i in range(k):
             self.cmb_play.addItem(f"{self.names[i]}만", i)
+        fm = self.cmb_play.fontMetrics()  # 펼친 목록도 가장 긴 항목만큼 넓게
+        widest = max(fm.horizontalAdvance(self.cmb_play.itemText(i)) for i in range(self.cmb_play.count()))
+        self.cmb_play.view().setMinimumWidth(widest + 48)
+        self.cmb_play.setMinimumWidth(widest + 56)
         self._update_controls()
 
     def _show_bands(self):
@@ -637,7 +660,6 @@ class DiarWindow(QDialog):
             return
         s = self.segs[r]
         self.band.set_segments(self.segs, r)
-        self.wave.set_selection((s.start, s.end), emit=False)
         self.wave.reveal(s.start, s.end)
         self._seek(s.start)
 
@@ -695,6 +717,23 @@ class DiarWindow(QDialog):
             self.wave.reveal(t, t + 1)
             self._seek(t)
 
+    def zoom_in(self):
+        if self.x is None:
+            return
+        a, b = self.wave.view
+        t = self.wave.playhead
+        self.wave.zoom_at(t if t is not None and a <= t <= b else (a + b) / 2, 0.6)
+
+    def zoom_out(self):
+        if self.x is None:
+            return
+        a, b = self.wave.view
+        self.wave.zoom_at((a + b) / 2, 1 / 0.6)
+
+    def zoom_all(self):
+        if self.x is not None:
+            self.wave.zoom_all()
+
     def _play_samples(self):
         i = self.cmb_play.currentData()
         if i is None or i < 0:
@@ -705,9 +744,7 @@ class DiarWindow(QDialog):
         if self.x is None:
             return
         sig = self._play_samples()
-        sel = self.wave.sel
-        end = sel[1] if sel and sel[0] <= t < sel[1] else None
-        self.player.play("diar", sig[:, None], RATE, t, end)
+        self.player.play("diar", sig[:, None], RATE, t, None)  # 구간 재생 없음: 누른 곳부터 끝까지 (2026-12-20 사용자 결정)
 
     def toggle_play(self):
         if self.x is None:

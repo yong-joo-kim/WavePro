@@ -140,7 +140,12 @@ def load(path):
         ts = o.get("timestamp", "")
         t = o.get("type")
         if t == "attachment" and isinstance(o.get("attachment"), dict) and o["attachment"].get("type") == "queued_command":
-            add("user", ts, ("작업 중 보낸 메시지", o["attachment"].get("prompt", "")))
+            q = o["attachment"].get("prompt", "")
+            if isinstance(q, list):  # 새 형식: 글 조각 목록
+                q = "\n".join(b.get("text", "") for b in q if isinstance(b, dict) and b.get("type") == "text")
+            q = clean_user(q) if isinstance(q, str) else None
+            if q:
+                add("user", ts, ("작업 중 보낸 메시지", q))
         elif t == "user" and o.get("isCompactSummary"):
             add("note", ts, "대화가 길어 앞부분을 요약하고 이어서 진행함")
         elif t == "user" and not o.get("isMeta"):

@@ -86,7 +86,7 @@ def test_opens_first_unprocessed_and_status(win):
     tip = win.st_prog.toolTip()
     assert "사용자 분할 음성 Wav →" in tip and "원본 음성인식 Text →" in tip and "자동 분할 음성 Wav →" in tip
     assert "병합 음성 Wav →" in tip and "병합 음성인식 Text →" in tip and "(기본값)" in tip
-    assert not win.btn_create.isEnabled()
+    assert win.btn_create.isEnabled()  # 구간을 고르지 않아도 누를 수 있다(누르면 안내하거나 전체로 만든다, 2026-12-20)
 
 
 def test_create_pair_writes_wav_and_txt(win, qtbot):
@@ -314,7 +314,7 @@ def test_selection_length_resets_on_file_change(win):
     assert win.wave.sel is None
     assert (win.sp_start.value(), win.sp_end.value()) == (0, 0)
     assert win.lbl_len.text() == "길이 - (최대 30초)"
-    assert not win.btn_create.isEnabled()
+    assert win.btn_create.isEnabled()
 
 
 def test_delete_icon_next_to_play(win, qtbot, monkeypatch):
@@ -384,12 +384,79 @@ def test_delete_blocked_while_creating(win, qtbot, monkeypatch):
 
 
 def test_layout_shrinks_for_1360(win, qtbot):
-    """C-7: 좁은 화면에서 ① 안내 글은 줄어들고, 구역 머리 줄 단추는 여백을 줄여 ④ 단추 글자가 잘리지 않게 한다.
+    """C-7: 좁은 화면에서 ① 안내 글은 줄을 바꿔 모두 보이고(2026-12-20: 따로 한 줄), 구역 머리 줄 단추는 여백을 줄여 ④ 단추 글자가 잘리지 않게 한다.
     (offscreen은 실제 글꼴·테마가 없어 픽셀 폭을 비교할 수 없다. 실제 Windows 측정은 검증보고서 11절)"""
     from PySide6.QtWidgets import QLabel, QSizePolicy
     from wavepro.ui import theme
-    hint = next(l for l in win.findChildren(QLabel) if l.text().startswith("끌어서 구간 선택"))
-    assert hint.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Ignored and hint.toolTip()
+    hint = win.sel_hint
+    assert "끌어서 구간 선택" in hint.text() and hint.wordWrap() and hint.toolTip()
     head = win.btn_out_part.parentWidget()
     assert head.objectName() == "paneHead" and head.layout().spacing() <= 6
     assert "#paneHead QPushButton { padding: 0 7px; }" in theme.stylesheet("Malgun Gothic", "Consolas")
+
+
+def test_folder_without_wav_shows_nothing_from_other_folders(win, qtbot, tmp_path, speech_wav):
+    """2026-12-20 사용자 결정: 지정한 폴더 안의 파일만 대상이다. 원본 음성 폴더에 mp3·m4a만 있으면
+    코덱 변환 Wav 폴더에 .wav가 있어도 메인 목록은 비어 있고 [음성 변환] 안내만 한다."""
+    src = tmp_path / "통화"
+    src.mkdir()
+    (src / "통화1.m4a").write_bytes(b"x")
+    speech_wav("통화1.wav", dur=3.0, folder=src / "codec-wav")
+    win.open_folders(Folders(src=str(src)))
+    assert win.sources == [] and win.file_list.count() == 0 and win.drawer_dir.text() == str(src)
+    # 변환한 폴더를 직접 고르면 그 폴더의 .wav가 보인다
+    win.open_folders(Folders(src=str(src / "codec-wav")))
+    qtbot.waitUntil(lambda: win.audio is not None and win.cur == 0, timeout=3000)
+    assert [p.name for p in win.sources] == ["통화1.wav"]
+
+
+def test_create_without_selection_uses_whole_short_file_or_guides(win, qtbot):
+    """2026-12-20 사용자 보고: 음성인식 뒤 [학습용 파일 생성하기]가 꺼져 있어 만들 수 없었다.
+    구간을 고르지 않아도 누를 수 있고, 30초 이하 파일은 전체로 만들며 더 긴 파일은 고르는 방법을 알린다."""
+    assert win.wave.sel is None and win.btn_create.isEnabled()
+    win.btn_create.click()                                    # a_0001.wav 6초 → 전체
+    qtbot.waitUntil(lambda: len(win.pairs) == 1 and not win._creating, timeout=5000)
+    assert win.pairs[0].duration == pytest.approx(6.0, abs=0.01)
+    win.load_index(1, ask=False)                              # b_0002.wav 40초 → 안내만
+    assert win.wave.sel is None and win.btn_create.isEnabled()
+    win.btn_create.click()
+    assert not win._creating and len(win.pairs) == 0
+    assert "끌어" in win.st_msg.toolTip() + win.st_msg.text() and "40.0초" in win.st_msg.toolTip() + win.st_msg.text()
+    win.wave.set_selection((0.0, 30.5))                       # 30초 넘는 선택은 그대로 막는다 (FR-08)
+    assert not win.btn_create.isEnabled()
+
+
+def test_recognizing_badge_blinks_until_done(win, qtbot):
+    """2026-12-20 사용자 요청: '인식 중' 표시는 깜박여서 일하는 중임을 알린다. 끝나면 멈춘다."""
+    from wavepro.ui.blink import blinker
+    from wavepro.ui.main_window import set_badge
+    b = blinker()
+    set_badge(win.src_badge, "warn", "인식 중…")
+    assert b.active(win.src_badge)
+    b.tick()
+    assert win.src_badge.graphicsEffect() is not None and win.src_badge.graphicsEffect().opacity() < 1.0
+    b.tick()
+    assert win.src_badge.graphicsEffect() is None             # 다시 진하게
+    set_badge(win.src_badge, "ok", "자동 저장됨")
+    assert not b.active(win.src_badge) and win.src_badge.graphicsEffect() is None
+    flag = {"busy": True}
+    b.watch(win.out_badge, lambda: flag["busy"])
+    b._dim = False
+    b.tick()
+    assert win.out_badge.graphicsEffect() is not None
+    flag["busy"] = False
+    b.tick(); b.tick()
+    assert win.out_badge.graphicsEffect() is None
+    b.set(win.out_badge, False)
+
+
+def test_selection_hint_stays_fully_visible(win, qtbot):
+    """2026-12-20 사용자 보고: 선택 구간 줄의 안내 글이 길이 경고가 길어지면 '끌어'만 남고 잘렸다. 따로 한 줄로 두어 모두 보인다."""
+    win.load_index(1, ask=False)
+    win.wave.set_selection((0.0, 30.5))                       # 가장 긴 길이 글자("… — 30초 초과 (최대 30초)")
+    h = win.sel_hint
+    assert "끌어서 구간 선택" in h.text() and h.isVisible() and h.wordWrap()
+    qtbot.waitUntil(lambda: h.width() > 100, timeout=2000)
+    need = h.fontMetrics().horizontalAdvance(h.text())
+    lines = -(-need // max(h.contentsRect().width(), 1))      # 필요한 줄 수(올림)
+    assert h.height() >= lines * h.fontMetrics().height()     # 줄을 바꾸더라도 글자가 다 들어간다

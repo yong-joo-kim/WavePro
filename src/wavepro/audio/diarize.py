@@ -7,6 +7,8 @@
 4. 1.5초 창(0.75초 이동)마다 배경 GMM을 MAP 적응한 평균 이동(슈퍼벡터) → PCA·길이 정규화
 5. 코사인 유사도 + 자동 조정 스펙트럴 군집화(NME-SC)로 화자 수와 화자 결정
 6. 재분할: 화자별 GMM(MAP) + 비터비, 2~3회 반복해 10ms 단위 경계를 다듬음
+7. 짧은 대답 다시 판정(engine="nn", v0.3.0): 신경망 구간 모델 + 화자 지문(nndiar)이 1초 이하로 다른 화자라고
+   확신하는 조각만 바꾼다. 긴 말·화자 수는 1~6의 결과를 그대로 쓴다. 모델 파일이나 onnxruntime이 없으면 건너뛴다
 """
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -15,11 +17,13 @@ from pathlib import Path
 import numpy as np
 from scipy.linalg import eigh
 from scipy.ndimage import uniform_filter1d
+from scipy.special import logsumexp
 
 from . import features as F
 from . import vad as V
 
 HOP_S = F.HOP_S
+NN_DIR = Path(__file__).resolve().parents[1] / "models"  # 신경망 모델(seg.onnx, spk_nn.onnx)
 SPEAKER_NAMES = "ABCDEFGHIJ"
 
 
@@ -72,6 +76,52 @@ class Params:
     recheck_min_s: float = 0.4   # 지문을 잴 수 있는 가장 짧은 조각
     recheck_max_s: float = 2.5   # 이보다 긴 조각은 군집·재분할 결과를 믿는다
     recheck_dip_db: float = 8.0  # 앞뒤보다 이만큼 작아지는 순간을 말 사이 경계 후보로 본다
+    # VB-HMM 재분할 (v0.3.0 후보 A): 군집 결과에서 시작해 화자 모델과 시간 순서(화자는 이어 말한다)로 다시 나눈다.
+    # 묶음 크기를 맞추려 하지 않아, 한 사람이 대부분 말할 때 그 사람을 둘로 쪼개는 k-평균의 약점을 고친다
+    vb: bool = False
+    vb_fa: float = 0.3  # 관측 비중(작을수록 창 하나하나를 덜 믿는다)
+    vb_fb: float = 17.0  # 화자 모델 사전 비중
+    vb_loop: float = 0.95  # 같은 화자가 다음 창(0.75초 뒤)에도 이어 말할 확률
+    vb_iters: int = 10
+    vb_init_smooth: float = 5.0
+    win_runs: bool = False  # 창이 쉼(win_gap_s 이상)을 넘지 않게 말 덩어리 안에서만 자른다(짧은 대답도 자기 창을 갖게)
+    win_gap_s: float = 0.1
+    win_min_s: float = 0.3  # win_runs일 때 이보다 짧은 덩어리는 창을 만들지 않는다
+    merge_over: int = 0  # >0이면 k-평균으로 이만큼 잘게 나눈 뒤, 묶음 전체 지문의 PLDA 점수로 같은 사람끼리 합쳐 k명으로 줄인다
+    merge_same: float = 10.0  # k-평균 두 묶음의 묶음 지문 PLDA 점수가 이 이상(= 한 사람을 반으로 나눈 것)일 때만 합친 결과를 쓴다
+    switch_penalty_gap: float = None  # 쉼(gap_switch_s 이상) 바로 뒤에서 화자를 바꿀 때의 비용. None = switch_penalty와 같음
+    gap_switch_s: float = 0.1
+    switch_dip_db: float = 0.0  # >0이면 음량이 앞뒤보다 이만큼 잠깐 내려가는 곳도 화자를 쉽게 바꾼다
+    switch_penalty_dip: float = None  # 그곳의 전환 비용(None = switch_penalty_gap)
+    engine: str = "nn"  # nn(신경망 구간 모델 + 화자 지문으로 짧은 대답을 다시 판정. 모델·실행기가 없으면 classic) | classic
+    nn_seg: str = ""  # 신경망 구간 모델(ONNX) 경로. 비우면 models/seg.onnx
+    nn_emb: str = ""  # 신경망 화자 지문 모델(ONNX) 경로. 비우면 models/spk_nn.onnx
+    nn_step_s: float = 2.0  # 10초 조각을 옮기는 간격
+    nn_init: bool = True  # 기존 방식의 결과로 화자 중심을 잡는다(긴 말은 기존 방식이 잘 맞는다)
+    nn_windows: bool = True  # 화자 수를 정한 뒤, 창 지문을 신경망 지문으로 바꿔 화자를 다시 묶는다(실제 통화 시험 31쌍 DER 9.9 → 8.3%)
+    nn_short_conf: float = 0.6  # 그 조각의 신경망 확신(1등 - 2등 화자 발화 비율 평균)이 이 이상일 때만 바꾼다
+    nn_short_edge: bool = False  # 쉼에 닿은 조각만 바꾼다
+    nn_short_s: float = 1.0  # >0이면 기존 방식 결과를 바탕으로, 신경망 방식이 이 길이 이하로 다른 화자로 본 조각만 바꾼다
+    nn_prior: float = 0.0  # 조각 안 화자를 전체 화자에 맞출 때 기존 방식 판정에 주는 비중(길게 말한 화자일수록 크게)
+    nn_refine: int = 10  # 그 중심을 지문 k-평균으로 다듬는 횟수(0 = 다듬지 않음)
+    nn_constrain: bool = True  # 한 조각 안의 서로 다른 화자는 서로 다른 사람으로 맞춘다
+    # 2명일 때 k-평균 두 묶음의 중심 코사인이 이보다 크면(= 한 사람을 반으로 쪼갬. 한쪽이 아주 적게 말한 통화에서 생긴다)
+    # 대화 구조로 중심을 다시 잡는다(nndiar.pair_centers). 0이면 끔. 실제 통화 조정 76쌍에서는 0.8을 넘는 일이 없었다
+    nn_split_sim: float = 0.8
+    # 화자 수 자동에서 2명으로 판정된 뒤 제3의 화자 확인: 신경망 지문을 셋으로 나눠 세 묶음이 서로 닮지 않고
+    # (중심 코사인 최댓값 < nn_third_sim) 모두 nn_third_min 창 이상이면 3명으로 본다. 0이면 끔.
+    # 근거: 실제 통화 조정 76쌍 중 14쌍은 한 채널에 두 사람이 있었다(전화 돌려주기 등). 2명 통화는 셋으로 나누면
+    # 한 사람이 반으로 갈려 그 두 묶음이 닮는다(중앙값 0.83). 개인 통화 43건의 최솟값은 0.64(8창 이상 기준)
+    nn_third_sim: float = 0.6
+    nn_third_min: int = 8
+    # 그리고 세 묶음 중 한 쌍은 서로 거의 맞닿지 않아야 한다(이웃한 창에서 두 묶음이 바뀌는 횟수 / 작은 묶음 창 수 < 이 값).
+    # 돌려받은 사람과 처음 건 사람은 서로 말을 주고받지 않는다. 겹친 말·잡음이 따로 묶인 가짜 셋째 묶음은 두 화자 사이에 끼어 있다
+    nn_third_tr: float = 0.08
+    nn_auto: bool = False  # (내부) 화자 수 자동으로 2명이 나온 뒤의 신경망 묶기 단계에서만 켠다
+    spk_nn: str = ""  # (실험) 기존 방식의 창 지문을 신경망 지문으로 바꾼다. 비우면 i-vector 지문
+    nn_scale: float = 20.0  # 코사인 점수를 PLDA 점수 크기로 맞추는 배율
+    nn_offset: float = 0.3
+    vb_over: int = 0  # >0이면 군집 대신 PLDA 평균 연결로 이만큼 잘게 나눈 데서 시작한다(적게 말한 사람의 작은 묶음을 살린다)
 
 
 @dataclass
@@ -277,14 +327,15 @@ def silhouette(dist, labels):
 # ---------------------------------------------------------------- 재분할
 
 def viterbi(ll, penalty):
-    """ll: (T, K) 프레임 로그 우도. 화자를 바꿀 때마다 penalty를 뺀다."""
+    """ll: (T, K) 프레임 로그 우도. 화자를 바꿀 때마다 penalty를 뺀다(수 하나 또는 프레임마다 (T,) 배열)."""
     t_len, k = ll.shape
+    pen = np.broadcast_to(np.asarray(penalty, float), (t_len,))
     score = ll[0].copy()
     back = np.zeros((t_len, k), np.int32)
     for t in range(1, t_len):
         best_prev = score.argmax()
         stay = score
-        switch = score[best_prev] - penalty
+        switch = score[best_prev] - pen[t]
         use_switch = switch > stay
         back[t] = np.where(use_switch, best_prev, np.arange(k))
         score = np.where(use_switch, switch, stay) + ll[t]
@@ -374,6 +425,22 @@ def _windows(speech, win, shift):
     out = []
     for s, e in V.to_segments(speech, 1):
         s, e = int(s), int(e)
+        if e - s <= win:
+            out.append((s, e))
+            continue
+        starts = list(range(s, e - win + 1, shift))
+        if starts[-1] + win < e:
+            starts.append(e - win)
+        out.extend((t, t + win) for t in starts)
+    return out
+
+
+def _run_windows(sp_idx, win, shift, gap):
+    """음성 프레임 번호 공간의 창. 원래 시각으로 gap 프레임 넘게 쉬는 곳에서 끊긴 덩어리마다 따로 자른다."""
+    br = np.flatnonzero(np.diff(sp_idx) > gap) + 1
+    bounds = np.concatenate([[0], br, [len(sp_idx)]])
+    out = []
+    for s, e in zip(bounds[:-1].tolist(), bounds[1:].tolist()):
         if e - s <= win:
             out.append((s, e))
             continue
@@ -601,17 +668,200 @@ def merge_heights(S):
     return [top - float(h) for h in z[-3:, 2][::-1]]
 
 
-def spk_cluster(p, S, Y, wins, k, thr, minf, rng):
-    """지문 군집. 화자 수(k)가 정해졌으면 p.spk_cluster 방식, 아니면 점수 문턱 AHC."""
+def _forward_backward(lls, ltr, lip):
+    """로그 영역 전후향. lls (T, S), ltr (S, S) 로그 전이, lip (S,) 로그 시작 확률.
+    반환: 사후 확률 (T, S), 전체 로그 우도, 전향·후향 로그 값."""
+    T, S = lls.shape
+    lfw = np.empty((T, S))
+    lbw = np.zeros((T, S))
+    lfw[0] = lls[0] + lip
+    for t in range(1, T):
+        lfw[t] = lls[t] + logsumexp(lfw[t - 1][:, None] + ltr, axis=0)
+    for t in range(T - 2, -1, -1):
+        lbw[t] = logsumexp(ltr + lls[t + 1] + lbw[t + 1], axis=1)
+    tll = logsumexp(lfw[-1])
+    return np.exp(lfw + lbw - tll), tll, lfw, lbw
+
+
+def vbx(Y, init, Sb, Sw, fa=0.3, fb=17.0, loop=0.95, iters=10, init_smooth=5.0, eps=1e-4):
+    """VB-HMM 화자 재분할(VBx 방식). Y: (창, d) PLDA 공간 지문(시간 순), init: 창 라벨(시작점).
+
+    지문을 화자 안 분산 = 단위, 화자 사이 분산 = 대각(Phi)이 되게 바꾼 뒤, 화자마다 잠재 변수를 둔
+    은닉 마르코프 모델(같은 화자 유지 확률 loop)을 변분 베이즈로 푼다. 쓰이지 않는 화자는 비중(pi)이 0으로 줄어 사라진다.
+    반환: (창별 화자 사후 확률 (창, S), 화자 비중 pi (S,), 반복 수)."""
+    vals, vecs = eigh(Sb, Sw)
+    order = np.argsort(vals)[::-1]
+    phi = np.maximum(vals[order], 1e-6)
+    X = Y @ vecs[:, order]
+    T, D = X.shape
+    S = int(init.max()) + 1
+    q = np.zeros((T, S))
+    q[np.arange(T), init] = 1.0
+    q = np.exp(q * init_smooth)
+    q /= q.sum(1, keepdims=True)
+    pi = np.full(S, 1.0 / S)
+    G = -0.5 * ((X ** 2).sum(1, keepdims=True) + D * np.log(2 * np.pi))
+    rho = X * np.sqrt(phi)
+    prev = None
+    it = 0
+    for it in range(1, iters + 1):
+        inv_l = 1.0 / (1.0 + fa / fb * q.sum(0)[:, None] * phi)  # (S, D)
+        alpha = fa / fb * inv_l * (q.T @ rho)  # (S, D)
+        lp = fa * (rho @ alpha.T - 0.5 * (inv_l + alpha ** 2) @ phi + G)  # (T, S)
+        tr = np.eye(S) * loop + (1.0 - loop) * pi[None, :]
+        with np.errstate(divide="ignore"):
+            ltr, lpi = np.log(tr), np.log(np.maximum(pi, 1e-300))
+        q, tll, lfw, lbw = _forward_backward(lp, ltr, lpi)
+        elbo = tll + fb * 0.5 * np.sum(np.log(inv_l) - inv_l - alpha ** 2 + 1)
+        # 화자 비중: 시작 + 다른 화자에서 넘어온 기대 횟수
+        trans_in = np.exp(logsumexp(lfw[:-1], axis=1, keepdims=True) + lp[1:] + lbw[1:] - tll).sum(0)
+        pi = q[0] + (1.0 - loop) * pi * trans_in
+        pi /= pi.sum()
+        if prev is not None and elbo - prev < eps:
+            break
+        prev = elbo
+    return q, pi, it
+
+
+def _vb_refine(p, Y, lab, k, spk, fixed):
+    """군집 라벨을 VB-HMM으로 다시 나눈다. fixed면 화자 수가 줄어든 결과는 버리고 원래 라벨을 쓴다."""
+    if not p.vb or spk is None or spk.Sb is None or k < 2 or len(Y) < 4:
+        return lab, k, {}
+    q, pi, it = vbx(Y, lab, spk.Sb, spk.Sw, p.vb_fa, p.vb_fb, p.vb_loop, p.vb_iters, p.vb_init_smooth)
+    new = q.argmax(1)
+    used = np.unique(new)
+    info = {"vb_iters": it, "vb_pi": [round(float(v), 3) for v in pi], "vb_changed": round(float((new != lab).mean()), 3)}
+    if len(used) < 2 or (fixed and len(used) < k):
+        info["vb_kept"] = True
+        return lab, k, info
+    _, new = np.unique(new, return_inverse=True)
+    return new, int(new.max()) + 1, info
+
+
+def _merge_to(Y, lab, k, spk):
+    """화자 수가 k보다 많으면 묶음 평균 지문의 PLDA 점수가 가장 높은(가장 비슷한) 두 묶음을 차례로 합친다."""
+    lab = lab.copy()
+    while len(np.unique(lab)) > k:
+        ks = np.unique(lab)
+        mus = np.array([Y[lab == c].mean(0) for c in ks])
+        sc = spk.back.score_matrix(mus)
+        np.fill_diagonal(sc, -np.inf)
+        i, j = np.unravel_index(int(np.argmax(sc)), sc.shape)
+        lab[lab == ks[j]] = ks[i]
+    _, lab = np.unique(lab, return_inverse=True)
+    return lab
+
+
+def _group_merge(Y, lab, k, spk, xs, wins):
+    """묶음마다 (창이 덮는) 음성 프레임 전체로 지문을 다시 재고, 가장 비슷한 두 묶음을 합치기를 k명이 될 때까지."""
+    lab = lab.copy()
+    cover = [np.zeros(len(xs), bool) for _ in range(int(lab.max()) + 1)]
+    for (s, e), c in zip(wins, lab):
+        cover[c][s:e] = True
+    groups = {c: cover[c] for c in np.unique(lab)}
+    merges = []
+    while len(groups) > k:
+        ks = sorted(groups)
+        sc = spk.back.score_matrix(spk.embed_groups(xs, [groups[c] for c in ks]))
+        np.fill_diagonal(sc, -np.inf)
+        i, j = np.unravel_index(int(np.argmax(sc)), sc.shape)
+        a, b = ks[i], ks[j]
+        merges.append(round(float(sc[i, j]), 1))
+        groups[a] = groups[a] | groups.pop(b)
+        lab[lab == b] = a
+    _, lab = np.unique(lab, return_inverse=True)
+    return lab, merges
+
+
+def _between_score(lab, spk, xs, wins):
+    """묶음마다 창이 덮는 음성 프레임 전체 지문의 PLDA 점수 중 가장 높은(가장 닮은) 두 묶음의 점수."""
+    k = int(lab.max()) + 1
+    cover = [np.zeros(len(xs), bool) for _ in range(k)]
+    for (s, e), c in zip(wins, lab):
+        cover[c][s:e] = True
+    sc = spk.back.score_matrix(spk.embed_groups(xs, cover))
+    np.fill_diagonal(sc, -np.inf)
+    return float(sc.max())
+
+
+def _vb_over(p, S, Y, wins, k, thr, minf, rng, spk):
+    """잘게 나눈 데서 VB-HMM으로 같은 사람을 합친다. k가 정해졌으면 k명으로 맞춘다(모자라면 None)."""
+    n0 = min(p.vb_over, len(Y) - 1)
+    lab0, k0, _ = plda_ahc(S, wins, n0, p.max_speakers, thr, minf)
+    q, pi, it = vbx(Y, lab0, spk.Sb, spk.Sw, p.vb_fa, p.vb_fb, p.vb_loop, p.vb_iters, p.vb_init_smooth)
+    _, lab = np.unique(q.argmax(1), return_inverse=True)
+    kv = int(lab.max()) + 1
+    info = {"vb_iters": it, "vb_over": n0, "vb_k": kv}
+    if k:
+        if kv < k:
+            return None, info
+        lab = _merge_to(Y, lab, k, spk)
+    return lab, info
+
+
+def spk_cluster(p, S, Y, wins, k, thr, minf, rng, spk=None, xs=None):
+    """지문 군집. 화자 수(k)가 정해졌으면 p.spk_cluster 방식, 아니면 점수 문턱 AHC. p.vb면 VB-HMM으로 다시 나눈다."""
+    if k and p.merge_over > k and spk is not None and xs is not None and len(Y) > p.merge_over * 2:
+        # k-평균 결과의 두 화자가 같은 사람처럼 보이면(한 사람을 반으로 나눔) 잘게 나눈 뒤 같은 사람끼리 합친다
+        yn = Y / np.maximum(np.linalg.norm(Y, axis=1, keepdims=True), 1e-10)
+        km = _kmeans(yn, k, rng)
+        _, km = np.unique(km, return_inverse=True)
+        s_k = _between_score(km, spk, xs, wins)
+        if s_k < p.merge_same:
+            return km, int(km.max()) + 1, {"clusters": int(km.max()) + 1, "method": p.spk_cluster, "between": round(s_k, 1)}
+        lab = _kmeans(yn, p.merge_over, rng)
+        _, lab = np.unique(lab, return_inverse=True)
+        lab, merges = _group_merge(Y, lab, k, spk, xs, wins)
+        return lab, int(lab.max()) + 1, {"clusters": int(lab.max()) + 1, "method": "merge_over", "merges": merges,
+                                          "between": round(s_k, 1)}
+    if p.vb and p.vb_over and spk is not None and spk.Sb is not None and len(Y) > max(k, 2) + 2:
+        lab, vi = _vb_over(p, S, Y, wins, k, thr, minf, rng, spk)
+        if lab is not None:
+            return lab, int(lab.max()) + 1, {"clusters": int(lab.max()) + 1, "method": "vb_over", **vi}
     if not k or p.spk_cluster == "ahc" or len(Y) <= k:
-        return plda_ahc(S, wins, k, p.max_speakers, thr, minf)
+        lab, kk, info = plda_ahc(S, wins, k, p.max_speakers, thr, minf)
+        lab, kk, vi = _vb_refine(p, Y, lab, kk, spk, fixed=bool(k))
+        return lab, kk, {**info, **vi, "clusters": kk}
     yn = Y / np.maximum(np.linalg.norm(Y, axis=1, keepdims=True), 1e-10)
     if p.spk_cluster == "kmeans":
         lab = _kmeans(yn, k, rng)
+        ctx = getattr(spk, "ctx", None)
+        if k == 2 and ctx is not None and p.nn_auto and p.nn_third_sim > 0 and len(yn) >= 3 * p.nn_third_min:
+            l3 = _kmeans(yn, 3, rng)
+            _, l3 = np.unique(l3, return_inverse=True)
+            if l3.max() == 2 and np.bincount(l3).min() >= p.nn_third_min:
+                c3 = np.array([yn[l3 == g].mean(0) for g in range(3)])
+                c3 /= np.maximum(np.linalg.norm(c3, axis=1, keepdims=True), 1e-10)
+                s3 = c3 @ c3.T
+                top = float(max(s3[0, 1], s3[0, 2], s3[1, 2]))
+                n3 = np.bincount(l3)
+                a3, b3 = l3[:-1], l3[1:]
+                tr = min((((a3 == i) & (b3 == j)) | ((a3 == j) & (b3 == i))).sum() / min(n3[i], n3[j])
+                         for i, j in ((0, 1), (0, 2), (1, 2)))
+                if top < p.nn_third_sim and tr < p.nn_third_tr:
+                    return l3, 3, {"clusters": 3, "method": "third", "third_sim": round(top, 3)}
+        if k == 2 and ctx is not None and p.nn_split_sim > 0 and len(np.unique(lab)) == 2:
+            c = np.array([yn[lab == g].mean(0) for g in (0, 1)])
+            c /= np.maximum(np.linalg.norm(c, axis=1, keepdims=True), 1e-10)
+            sim = float(c[0] @ c[1])
+            if sim > p.nn_split_sim:
+                from . import nndiar
+                try:
+                    cen = nndiar.pair_centers(*ctx, stop=getattr(spk, "stop", None))
+                except Exception:  # 구간 모델 실패: 보정 없이 k-평균 결과를 쓴다
+                    cen = None
+                _check(getattr(spk, "stop", None))
+                if cen is not None:
+                    new = (yn @ cen.T).argmax(1)
+                    if len(np.unique(new)) == 2:
+                        _, new = np.unique(new, return_inverse=True)
+                        lab, kk, vi = _vb_refine(p, Y, new, 2, spk, fixed=True)
+                        return lab, kk, {"clusters": kk, "method": "pair_centers", "split_sim": round(sim, 3), **vi}
     else:
         lab, _, _ = nme_spectral(yn @ yn.T, k, p.max_speakers, rng)
     _, lab = np.unique(lab, return_inverse=True)
-    return lab, int(lab.max()) + 1, {"clusters": int(lab.max()) + 1, "method": p.spk_cluster}
+    lab, kk, vi = _vb_refine(p, Y, lab, int(lab.max()) + 1, spk, fixed=True)
+    return lab, kk, {"clusters": kk, "method": p.spk_cluster, **vi}
 
 
 def _logdet(a):
@@ -732,7 +982,122 @@ def labels_to_segments(labels, hop=HOP_S):
 
 
 def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
-    """화자 분리. samples: 모노 또는 (프레임, 채널) float. progress(0~1, 글자)."""
+    """화자 분리. samples: 모노 또는 (프레임, 채널) float. progress(0~1, 글자).
+
+    engine="nn"이고 신경망 모델이 있으면: 기존 방식으로 음성 구간·화자 수를 정한 뒤, 누가 언제 말했는지는 신경망 방식(nndiar)으로 다시 정한다."""
+    p = params or Params()
+    seg_path = emb_path = None
+    if p.engine == "nn":
+        from . import nndiar
+        seg_path, emb_path = p.nn_seg or str(NN_DIR / "seg.onnx"), p.nn_emb or str(NN_DIR / "spk_nn.onnx")
+        if not nndiar.available(seg_path, emb_path):
+            seg_path = None
+    if seg_path is None:
+        return _diarize_classic(samples, rate, p, progress, stop, speech)
+
+    def first(v, msg):  # 기존 방식이 0~50%, 신경망 지문으로 다시 묶기 50~85%, 짧은 대답 확인 85~100%
+        if progress is not None:
+            progress(0.50 * v, "경계 다듬기" if v >= 1.0 else msg)
+
+    def second(v, msg):
+        if progress is not None:
+            progress(0.50 + 0.35 * v, "화자 다시 묶기")
+
+    res = _diarize_classic(samples, rate, p, first, stop, speech)
+    if res.n_speakers < 2:
+        if progress is not None:
+            progress(1.0, "완료")
+        return res
+    if p.nn_windows and not p.spk_nn and p.use_spk_model:
+        # 화자 수는 위(i-vector 지문 + 판정기)에서 정한 대로 두고, 누가 말했는지는 신경망 지문으로 다시 묶는다
+        from dataclasses import replace
+        p2 = replace(p, n_speakers=res.n_speakers, spk_nn=emb_path, nn_auto=p.n_speakers == 0 and res.n_speakers == 2)
+        try:
+            r2 = _diarize_classic(samples, rate, p2, second, stop, res.speech)
+        except DiarizeStopped:
+            raise
+        except Exception as e:  # 신경망 지문 단계가 실패하면 기존 방식 결과를 그대로 쓴다
+            res.info["nn_error"] = f"{type(e).__name__}: {e}"
+            r2 = None
+        if r2 is not None and (r2.n_speakers == res.n_speakers or (p2.nn_auto and r2.n_speakers == 3 and r2.info.get("method") == "third")):
+            r2.info.update({k: v for k, v in res.info.items() if k in ("count_vec", "count_prob")})
+            res = r2
+    if progress is not None:
+        progress(0.86, "짧은 대답 확인")
+    x = F.prepare(samples, rate)
+    try:
+        out = _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop)
+    except DiarizeStopped:
+        raise
+    except Exception as e:  # 신경망 단계가 실패해도 기존 방식 결과는 돌려준다
+        res.info["nn_error"] = f"{type(e).__name__}: {e}"
+        out = res
+    if progress is not None:
+        progress(1.0, "완료")
+    return out
+
+
+def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
+    out = nndiar.relabel(x, res.speech, res.n_speakers, seg_path, emb_path, p.nn_step_s, constrain=p.nn_constrain,
+                         stop=stop, init=res.labels if p.nn_init else None, refine=p.nn_refine,
+                         prior=p.nn_prior)
+    _check(stop)
+    if out is None:
+        return res
+    labels, labels2, info = out
+    k = res.n_speakers
+    if p.nn_short_s > 0:
+        labels, labels2, info["nn_changed"] = _fuse_short(res, labels, labels2, p.nn_short_s, conf=info.get("conf"),
+                                                          min_conf=p.nn_short_conf, edge=p.nn_short_edge)
+    info.pop("conf", None)
+    labels = _drop_short(labels, res.speech, int(p.min_segment_s / HOP_S))
+    labels = _absorb_fragments(labels, int(p.min_segment_s / HOP_S))
+    order = []
+    for v in labels[labels >= 0]:
+        if v not in order:
+            order.append(int(v))
+            if len(order) == k:
+                break
+    lut = np.full(k + 1, -1, int)
+    for i, o in enumerate(order):
+        lut[o] = i
+    labels, labels2 = lut[labels], lut[labels2]
+    labels2[labels2 == labels] = -1
+    info = dict(res.info, **info, overlap_s=round(float((labels2 >= 0).sum() * HOP_S), 2))
+    return Result(build_segments(labels, labels2, len(order)), len(order), res.duration, res.speech, labels, info, labels2)
+
+
+def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=False):
+    """기존 방식 결과를 바탕으로, 신경망 방식이 짧게(short_s 이하) 다른 화자로 본 말 조각만 바꾼다.
+    긴 말은 기존 방식이, 짧은 대답은 신경망 방식이 더 잘 맞기 때문이다. 반환 (주 화자, 두 번째 화자, 바꾼 조각 수)."""
+    base = res.labels.copy()
+    n = min(len(base), len(nn))
+    sp = np.flatnonzero((nn[:n] >= 0) & (base[:n] >= 0))
+    changed = 0
+    if len(sp):
+        cut = np.flatnonzero((np.diff(nn[sp]) != 0) | (np.diff(sp) > int(gap_s / HOP_S))) + 1
+        for a, b in zip(np.concatenate([[0], cut]), np.concatenate([cut, [len(sp)]])):
+            fr = sp[a:b]
+            if len(fr) > int(short_s / HOP_S):
+                continue
+            if conf is not None and min_conf > 0 and conf[fr].mean() < min_conf:
+                continue
+            if edge:  # 쉼에 닿은 조각만(말 한가운데의 짧은 뒤바뀜은 믿지 않는다)
+                g = int(0.1 / HOP_S)
+                before = fr[0] - g < 0 or (res.labels[fr[0] - g:fr[0]] < 0).any()
+                after = fr[-1] + 1 + g > n or (res.labels[fr[-1] + 1:fr[-1] + 1 + g] < 0).any()
+                if not (before or after):
+                    continue
+            diff = base[fr] != nn[fr[0]]
+            if diff.mean() > 0.5:
+                base[fr] = nn[fr[0]]
+                changed += 1
+    l2 = nn2.copy() if res.labels2 is None else res.labels2.copy()
+    l2[l2 == base] = -1
+    return base, l2, changed
+
+
+def _diarize_classic(samples, rate, params=None, progress=None, stop=None, speech=None):
     p = params or Params()
     rng = np.random.default_rng(p.seed)
 
@@ -774,10 +1139,23 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
     post = ubm.posteriors(xs)[0]  # (음성 프레임, C)
     win, shift = int(p.win_s / HOP_S), int(p.shift_s / HOP_S)
     # 음성 프레임만 이어 붙인 번호 공간에서 창을 만든다(쉼을 건너뛰어 창이 음성으로 차게)
-    wins = _windows(np.ones(len(sp_idx), bool), win, shift)
-    # 음성 구간 경계(긴 쉼)를 넘는 창은 쓰되, 0.5초 미만 창은 버린다
-    wins = [w for w in wins if w[1] - w[0] >= 50] or wins
+    if p.win_runs:
+        # 쉼으로 나뉜 말 덩어리마다 따로 자른다(덩어리 경계 = 음성 프레임 번호가 win_gap_s 넘게 건너뛰는 곳)
+        wins = _run_windows(sp_idx, win, shift, max(1, int(p.win_gap_s / HOP_S)))
+        wins = [w for w in wins if w[1] - w[0] >= int(p.win_min_s / HOP_S)] or wins
+    else:
+        wins = _windows(np.ones(len(sp_idx), bool), win, shift)
+        # 음성 구간 경계(긴 쉼)를 넘는 창은 쓰되, 0.5초 미만 창은 버린다
+        wins = [w for w in wins if w[1] - w[0] >= 50] or wins
     spk = _spk_model() if p.use_spk_model else None
+    if p.use_spk_model and p.spk_nn:
+        from . import nnspk
+        nn = nnspk.load(p.spk_nn)
+        if nn is not None:
+            spk = nn.bind(x, sp_idx, p.nn_scale, p.nn_offset)
+            spk.ctx = (x, speech, p.nn_seg or str(NN_DIR / "seg.onnx"), p.spk_nn)  # 대화 구조로 중심 다시 잡기용(spk_cluster)
+            spk.check = lambda: _check(stop)  # 지문을 재는 동안에도 [중지]를 듣는다
+            spk.stop = stop
     if spk is not None and len(wins) >= 2:
         report(0.45, "화자 특징 추출")
         Y = spk.embed_windows(xs, wins)
@@ -786,7 +1164,7 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
         minf = int(p.min_cluster_s / HOP_S)
         cm = None if p.n_speakers else _count_model()
         if p.n_speakers or (cm is None and not p.collect_count):
-            wl, k, cinfo = spk_cluster(p, S, Y, wins, p.n_speakers, thr, minf, rng)
+            wl, k, cinfo = spk_cluster(p, S, Y, wins, p.n_speakers, thr, minf, rng, spk, xs)
             out = _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, report, stop)
             return _recheck(out, x, sp_idx, xs, wins, Y, spk, p)
         # 화자 수 자동: 2명·3명으로 각각 나눈 뒤 판정기로 1·2·3명 중 고른다
@@ -796,7 +1174,7 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
             # 2명·3명 후보를 차례로 다듬는다: 진행값이 0.6~0.78, 0.78~0.96으로 이어지고 '완료'는 마지막에 한 번만 알린다
             def sub(v, msg, lo=lo, kk=kk):
                 report(lo + 0.18 * (min(max(v, 0.6), 1.0) - 0.6) / 0.4, f"경계 다듬기 ({kk}명 후보)")
-            wl, k, cinfo = spk_cluster(p, S, Y, wins, kk, thr, minf, rng)
+            wl, k, cinfo = spk_cluster(p, S, Y, wins, kk, thr, minf, rng, spk, xs)
             res[kk] = _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, post, probs, sub, stop)
         report(0.97, "화자 수 판정")
         vec = count_vector(res[2], res[3], heights, sp_idx, xs, x, f0, spk)
@@ -884,6 +1262,17 @@ def _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, 
 
     report(0.6, "경계 다듬기")
     last_ll = None
+    pen = p.switch_penalty
+    if p.switch_penalty_gap is not None and len(sp_idx) > 1:
+        # 쉼 뒤(말 덩어리 첫 프레임)에서는 화자를 쉽게 바꾸고, 이어지는 말 중간에서는 그대로 어렵게
+        pen = np.full(len(sp_idx), float(p.switch_penalty))
+        pen[1:][np.diff(sp_idx) > max(1, int(p.gap_switch_s / HOP_S))] = p.switch_penalty_gap
+        if p.switch_dip_db > 0:
+            from scipy.ndimage import maximum_filter1d, minimum_filter1d
+            es = uniform_filter1d(F.log_energy(x), 5)
+            low = (es == minimum_filter1d(es, 31)) & (es < maximum_filter1d(es, 101) - p.switch_dip_db)
+            dip = low[np.minimum(sp_idx, len(low) - 1)]
+            pen[dip] = np.minimum(pen[dip], p.switch_penalty_gap if p.switch_penalty_dip is None else p.switch_penalty_dip)
     if k > 1:
         for it in range(p.reseg_iters):
             models = []
@@ -898,7 +1287,7 @@ def _finish(p, x, duration, n, speech, sp_idx, xs, f0, wins, wl, k, cinfo, ubm, 
                 ll += p.level_weight * level_loglik(level, flab, k)
             if p.smooth_frames > 1:
                 ll = uniform_filter1d(ll, p.smooth_frames, axis=0)
-            new = viterbi(ll, p.switch_penalty)
+            new = viterbi(ll, pen)
             # 사라진 화자 정리
             used = np.unique(new)
             if len(used) < k:

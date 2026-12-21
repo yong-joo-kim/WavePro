@@ -173,6 +173,11 @@ def test_live_merge_window_1005(qtbot, tmp_path, monkeypatch):
     d = win.merge_dlg
     qtbot.waitUntil(lambda: d.isVisible(), timeout=3000)
     assert [e.key for e in d.entries] == [PAIR_KEY]
+    sample_merge = ROOT / "data" / "sample" / "merge-wav"   # 사용자가 프로그램으로 만들어 둔 것이 있을 수 있다 — 시험이 건드리지 않는지만 본다
+
+    def snapshot():
+        return sorted((p.name, p.stat().st_mtime_ns) for p in sample_merge.iterdir()) if sample_merge.exists() else None
+    before = snapshot()
     t0 = time.perf_counter()
     d.run_pair()
     qtbot.waitUntil(lambda: d.job is None, timeout=600000)
@@ -184,7 +189,7 @@ def test_live_merge_window_1005(qtbot, tmp_path, monkeypatch):
     assert all(st == "words" and w for st, w in ch.values()), {s: (st, len(w or [])) for s, (st, w) in ch.items()}
     for st, w in ch.values():
         assert all(x["end"] >= x["start"] for x in w)
-    assert Path(out_dirs["full"]).is_dir() and not (ROOT / "data" / "sample" / "merge-wav").exists()
+    assert Path(out_dirs["full"]).is_dir() and snapshot() == before
     # 2) .merge.wav: 스테레오 L = rx, R = tx (보정 0), 길이 = 긴 쪽
     m = wavio.read(paths.merge_wav_path(f, PAIR_KEY))
     rx_a, tx_a = wavio.read(PAIR[0]), wavio.read(PAIR[1])

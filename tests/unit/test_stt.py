@@ -352,3 +352,11 @@ def test_api_key_hidden_in_printed_config(tmp_path):
     assert stt["api_key"] == key and cfg["stt"]["api_key"] == key
     config.save(cfg, p)
     assert json.loads(p.read_text(encoding="utf-8"))["stt"]["api_key"] == key
+
+
+def test_extract_words_drops_punctuation_only_items():
+    """v0.3.1: 서버가 문장 부호만 따로 보낸 항목(",", ".")은 단어로 치지 않는다. 부호가 붙은 단어는 그대로 둔다."""
+    msgs = [{"words": [{"word": "아팠나요?", "start": 10.3, "end": 11.1}, {"word": ",", "start": 12.6, "end": 12.6},
+                       {"word": "요즘", "start": 13.4, "end": 13.4}, {"word": " . ", "start": 14.0, "end": 14.0},
+                       {"word": "3", "start": 15.0, "end": 15.1}]}]
+    assert [w["word"] for w in client.extract_words(msgs)] == ["아팠나요?", "요즘", "3"]

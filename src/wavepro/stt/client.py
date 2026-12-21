@@ -4,6 +4,7 @@
 절차: ready(JSON) → PCM 바이너리(chunk_bytes 단위) → finalize → 서버 {"cmd":"finished"} 수신 시 종료.
 """
 import json
+import re
 import socket
 import threading
 import time
@@ -12,6 +13,7 @@ import urllib.request
 import websocket
 
 BYTES_PER_SEC = 16000  # 8kHz * 16bit * mono
+_HAS_LETTER = re.compile(r"\w")  # 글자·숫자가 하나라도 있는 단어
 KEEPALIVE_IDLE_S = 10      # 이만큼 오가는 것이 없으면 운영체제가 연결 확인 신호를 보낸다
 KEEPALIVE_INTERVAL_S = 2   # 응답이 없으면 이 간격으로 다시 보낸다 (Windows는 10회, 약 30초 안에 끊김 판정)
 
@@ -96,13 +98,14 @@ def merge_messages(msgs):
 
 def extract_words(msgs):
     """최종 인식 메시지의 단어별 시간 정보 [{"word","start","end"}] (result_config.word_alignment=true일 때).
-    서버는 여러 메시지로 나눠 보내도 시간은 파일 처음 기준(초)이다. 중복은 (단어, 시작, 끝)으로 제거한다."""
+    서버는 여러 메시지로 나눠 보내도 시간은 파일 처음 기준(초)이다. 중복은 (단어, 시작, 끝)으로 제거한다.
+    글자·숫자 없이 문장 부호만 있는 항목(",", "." 등)은 뺀다(부호만 있는 발화 줄이 생기지 않게, v0.3.1)."""
     seen, out = set(), []
     for m in msgs:
         if not isinstance(m, dict) or m.get("partial") or m.get("is_final", True) is False or m.get("final") is False:
             continue
         for w in m.get("words") or []:
-            if not isinstance(w, dict) or not str(w.get("word", "")).strip():
+            if not isinstance(w, dict) or not _HAS_LETTER.search(str(w.get("word", ""))):
                 continue
             try:
                 item = {"word": str(w["word"]).strip(), "start": float(w["start"]), "end": float(w["end"])}

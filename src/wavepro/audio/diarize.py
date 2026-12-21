@@ -119,6 +119,10 @@ class Params:
     nn_third_tr: float = 0.08
     nn_auto: bool = False  # (내부) 화자 수 자동으로 2명이 나온 뒤의 신경망 묶기 단계에서만 켠다
     spk_nn: str = ""  # (실험) 기존 방식의 창 지문을 신경망 지문으로 바꾼다. 비우면 i-vector 지문
+    # (v0.3.1) 신경망 지문으로 다시 묶는 단계에서만: 창을 쉼으로 나뉜 말 덩어리 안에서 1.2초/0.6초로 자르고(두 사람 말이 한 창에
+    # 섞이지 않게) 프레임 재분할(비터비)을 하지 않는다. 화자 수 판정(첫 단계)은 그대로 둔다.
+    # 실제 통화 시험 31쌍 DER 8.3 → 6.8%, 갈라짐 5.1 → 3.6%(2명·자동), 합성 300건 DER 12.0 → 10.4%(시험결과 14절)
+    nn_win: bool = True
     nn_scale: float = 20.0  # 코사인 점수를 PLDA 점수 크기로 맞추는 배율
     nn_offset: float = 0.3
     vb_over: int = 0  # >0이면 군집 대신 PLDA 평균 연결로 이만큼 잘게 나눈 데서 시작한다(적게 말한 사람의 작은 묶음을 살린다)
@@ -1012,6 +1016,8 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
         # 화자 수는 위(i-vector 지문 + 판정기)에서 정한 대로 두고, 누가 말했는지는 신경망 지문으로 다시 묶는다
         from dataclasses import replace
         p2 = replace(p, n_speakers=res.n_speakers, spk_nn=emb_path, nn_auto=p.n_speakers == 0 and res.n_speakers == 2)
+        if p.nn_win:
+            p2 = replace(p2, win_runs=True, win_s=1.2, shift_s=0.6, win_min_s=0.4, reseg_iters=0)
         try:
             r2 = _diarize_classic(samples, rate, p2, second, stop, res.speech)
         except DiarizeStopped:

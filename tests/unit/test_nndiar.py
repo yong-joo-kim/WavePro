@@ -159,6 +159,27 @@ def test_nn_regroup_failure_keeps_classic_result(monkeypatch):
     assert out is base and len(calls) == 2 and "지문 모델 실패" in out.info["nn_error"]
 
 
+def test_nn_win_applies_only_to_regroup_stage(monkeypatch):
+    """v0.3.1: 말 덩어리 안 창·재분할 생략은 신경망 지문으로 다시 묶는 단계에만 쓴다(화자 수 판정 단계는 그대로)."""
+    from wavepro.audio import nndiar
+    labels = np.r_[np.zeros(300, int), np.ones(300, int)]
+    base = D.Result([], 2, 6.0, labels >= 0, labels, {}, np.full(600, -1, int))
+    seen = []
+
+    def classic(samples, rate, p, progress, stop, speech):
+        seen.append((bool(p.spk_nn), p.win_runs, p.win_s, p.shift_s, p.reseg_iters))
+        return base
+    monkeypatch.setattr(nndiar, "available", lambda *a: True)
+    monkeypatch.setattr(D, "_diarize_classic", classic)
+    monkeypatch.setattr(D, "_nn_relabel", lambda nd, x, res, *a: res)
+    assert D.Params().nn_win is True
+    D.diarize(np.zeros(48000, np.float32), 8000, D.Params())
+    assert seen == [(False, False, 1.5, 0.75, 3), (True, True, 1.2, 0.6, 0)]
+    seen.clear()
+    D.diarize(np.zeros(48000, np.float32), 8000, D.Params(nn_win=False))
+    assert seen == [(False, False, 1.5, 0.75, 3), (True, False, 1.5, 0.75, 3)]
+
+
 def test_embedding_batches_listen_to_stop():
     class M:
         dim = 4

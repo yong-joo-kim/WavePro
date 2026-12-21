@@ -180,6 +180,46 @@ def test_nn_win_applies_only_to_regroup_stage(monkeypatch):
     assert seen == [(False, False, 1.5, 0.75, 3), (True, False, 1.5, 0.75, 3)]
 
 
+def test_fuse_short_low_confidence_needs_voiceprint_agreement():
+    """v0.3.2: 확신이 낮은 짧은 조각은 목소리 지문이 같은 화자를 가리킬 때만 바꾼다. 확신이 높으면 지문을 묻지 않는다."""
+    base = np.zeros(600, int)
+    nn = base.copy()
+    nn[200:260] = 1
+    conf = np.full(600, 0.3)
+    asked = []
+
+    def agree(fr, target, cur):
+        asked.append((int(fr[0]), int(fr[-1]), target, cur))
+        return True
+    out, _, n = D._fuse_short(_res(base), nn, np.full(600, -1, int), 1.0, conf=conf, min_conf=0.6, verify=agree)
+    assert n == 1 and (out[200:260] == 1).all() and asked == [(200, 259, 1, 0)]
+    out, _, n = D._fuse_short(_res(base), nn, np.full(600, -1, int), 1.0, conf=conf, min_conf=0.6, verify=lambda *a: False)
+    assert n == 0 and (out == 0).all()
+    out, _, n = D._fuse_short(_res(base), nn, np.full(600, -1, int), 1.0, conf=conf, min_conf=0.6, verify=agree, lo_conf=0.5)
+    assert n == 0                                                     # 아주 낮은 확신은 보지 않는다
+    asked.clear()
+    out, _, n = D._fuse_short(_res(base), nn, np.full(600, -1, int), 1.0, conf=np.full(600, 0.9), min_conf=0.6, verify=agree)
+    assert n == 1 and asked == []
+    assert D.Params().nn_short_verify is True
+
+
+def test_short_verifier_without_long_runs_changes_nothing(monkeypatch):
+    """한 화자가 1.5초 이상 이어 말한 곳이 없으면 지문 중심을 못 잡는다: 확인 함수를 만들지 않는다(빈 평균으로 계산하지 않음)."""
+    class Bound:
+        check = None
+
+        def embed_windows(self, feat, wins):
+            assert wins, "빈 창 목록으로 지문을 재면 안 된다"
+            return np.tile(np.eye(4)[0], (len(wins), 1))
+
+    class Model:
+        def bind(self, x, sp_idx):
+            return Bound()
+    monkeypatch.setattr(nnspk, "load", lambda path: Model())
+    labels = np.r_[np.zeros(400, int), np.ones(60, int), np.zeros(200, int)]   # 화자 1은 0.6초뿐
+    assert D._short_verifier(np.zeros(8000, np.float32), _res(labels), "x.onnx", 0.0) is None
+
+
 def test_embedding_batches_listen_to_stop():
     class M:
         dim = 4

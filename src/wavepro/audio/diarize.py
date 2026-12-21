@@ -101,6 +101,12 @@ class Params:
     nn_windows: bool = True  # 화자 수를 정한 뒤, 창 지문을 신경망 지문으로 바꿔 화자를 다시 묶는다(실제 통화 시험 31쌍 DER 9.9 → 8.3%)
     nn_short_conf: float = 0.6  # 그 조각의 신경망 확신(1등 - 2등 화자 발화 비율 평균)이 이 이상일 때만 바꾼다
     nn_short_edge: bool = False  # 쉼에 닿은 조각만 바꾼다
+    # (v0.3.2) 확신이 nn_short_conf에 못 미치는 조각도, 그 조각의 목소리 지문이 바꿀 화자 쪽에 nn_short_margin(코사인 차) 넘게
+    # 가까우면 바꾼다. 확신이 nn_short_conf_lo 미만이면 보지 않는다. 구간 모델이 맞게 봤는데 확신 기준에 걸려 버려지던
+    # 짧은 대답을 살린다(실제 통화 시험 31쌍 0.3~1초 74.9 → 79.0%, DER 6.8 → 6.9%, 시험결과 15절)
+    nn_short_verify: bool = True
+    nn_short_conf_lo: float = 0.0
+    nn_short_margin: float = 0.0
     nn_short_s: float = 1.0  # >0이면 기존 방식 결과를 바탕으로, 신경망 방식이 이 길이 이하로 다른 화자로 본 조각만 바꾼다
     nn_prior: float = 0.0  # 조각 안 화자를 전체 화자에 맞출 때 기존 방식 판정에 주는 비중(길게 말한 화자일수록 크게)
     nn_refine: int = 10  # 그 중심을 지문 k-평균으로 다듬는 횟수(0 = 다듬지 않음)
@@ -1053,8 +1059,10 @@ def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     labels, labels2, info = out
     k = res.n_speakers
     if p.nn_short_s > 0:
+        verify = _short_verifier(x, res, emb_path, p.nn_short_margin, stop) if p.nn_short_verify else None
         labels, labels2, info["nn_changed"] = _fuse_short(res, labels, labels2, p.nn_short_s, conf=info.get("conf"),
-                                                          min_conf=p.nn_short_conf, edge=p.nn_short_edge)
+                                                          min_conf=p.nn_short_conf, edge=p.nn_short_edge,
+                                                          verify=verify, lo_conf=p.nn_short_conf_lo)
     info.pop("conf", None)
     labels = _drop_short(labels, res.speech, int(p.min_segment_s / HOP_S))
     labels = _absorb_fragments(labels, int(p.min_segment_s / HOP_S))
@@ -1073,7 +1081,48 @@ def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     return Result(build_segments(labels, labels2, len(order)), len(order), res.duration, res.speech, labels, info, labels2)
 
 
-def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=False):
+def _short_verifier(x, res, emb_path, margin, stop=None, win=150, max_wins=40):
+    """확신이 낮은 짧은 조각을 목소리 지문으로 확인하는 함수를 만든다. verify(프레임들, 바꿀 화자, 지금 화자) → 바꿔도 되는지.
+    화자 중심은 기존 결과에서 한 화자가 1.5초 이상 이어 말한 곳의 지문 평균이다. 모델이 없거나 중심을 못 잡으면 None."""
+    from . import nnspk
+    nn = nnspk.load(emb_path)
+    n = len(res.labels)
+    sp_idx = np.flatnonzero(res.speech[:n])
+    if nn is None or len(sp_idx) < win:
+        return None
+    b = nn.bind(x, sp_idx)
+    b.check = lambda: _check(stop)
+    lab = res.labels[sp_idx]
+    d = np.flatnonzero(np.diff(lab) != 0) + 1
+    bounds = np.concatenate([[0], d, [len(lab)]])
+    wins = {}
+    for s, e in zip(bounds[:-1].tolist(), bounds[1:].tolist()):
+        if lab[s] >= 0:
+            wins.setdefault(int(lab[s]), []).extend((t, t + win) for t in range(s, e - win + 1, win))
+    cen = {}
+    for c, ws in wins.items():
+        if not ws:  # 이 화자가 길게 이어 말한 곳이 없다: 중심을 잡지 않는다(그 화자가 얽힌 조각은 바꾸지 않음)
+            continue
+        if len(ws) > max_wins:
+            ws = [ws[i] for i in np.linspace(0, len(ws) - 1, max_wins).astype(int)]
+        m = b.embed_windows(None, ws).mean(0)
+        cen[c] = m / max(np.linalg.norm(m), 1e-10)
+    if len(cen) < 2:
+        return None
+    pos = np.full(n, -1, int)
+    pos[sp_idx] = np.arange(len(sp_idx))
+
+    def verify(fr, target, cur):
+        si = pos[fr[fr < n]]
+        si = si[si >= 0]
+        if len(si) < 20 or target not in cen or cur not in cen:
+            return False
+        e = b.embed_windows(None, [(int(si.min()), int(si.max()) + 1)])[0]
+        return float(e @ cen[target] - e @ cen[cur]) > margin
+    return verify
+
+
+def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=False, verify=None, lo_conf=0.0):
     """기존 방식 결과를 바탕으로, 신경망 방식이 짧게(short_s 이하) 다른 화자로 본 말 조각만 바꾼다.
     긴 말은 기존 방식이, 짧은 대답은 신경망 방식이 더 잘 맞기 때문이다. 반환 (주 화자, 두 번째 화자, 바꾼 조각 수)."""
     base = res.labels.copy()
@@ -1086,8 +1135,11 @@ def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=
             fr = sp[a:b]
             if len(fr) > int(short_s / HOP_S):
                 continue
+            check = False
             if conf is not None and min_conf > 0 and conf[fr].mean() < min_conf:
-                continue
+                if verify is None or conf[fr].mean() < lo_conf:
+                    continue
+                check = True  # 확신이 낮다: 목소리 지문이 같은 쪽을 가리킬 때만 바꾼다
             if edge:  # 쉼에 닿은 조각만(말 한가운데의 짧은 뒤바뀜은 믿지 않는다)
                 g = int(0.1 / HOP_S)
                 before = fr[0] - g < 0 or (res.labels[fr[0] - g:fr[0]] < 0).any()
@@ -1096,6 +1148,8 @@ def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=
                     continue
             diff = base[fr] != nn[fr[0]]
             if diff.mean() > 0.5:
+                if check and not verify(fr, int(nn[fr[0]]), int(np.bincount(base[fr]).argmax())):
+                    continue
                 base[fr] = nn[fr[0]]
                 changed += 1
     l2 = nn2.copy() if res.labels2 is None else res.labels2.copy()

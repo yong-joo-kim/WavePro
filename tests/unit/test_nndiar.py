@@ -233,3 +233,76 @@ def test_embedding_batches_listen_to_stop():
     b.check = check
     with pytest.raises(D.DiarizeStopped):
         b.embed_windows(None, [(0, 50), (50, 100)])
+
+
+class _ScanBound:
+    """시험용 지문 모델: 창 안에서 화자 1이 말한 비율만큼 화자 1 쪽으로 기운 지문을 낸다."""
+    check = None
+
+    def __init__(self, truth):
+        self.truth, self.calls = np.asarray(truth, float), 0
+
+    def embed_windows(self, feat, wins):
+        self.calls += len(wins)
+        f = np.array([self.truth[s:e].mean() for s, e in wins])
+        v = np.stack([1 - f, f], 1)
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+
+def _scan_ctx(truth, speakers=(0, 1)):
+    n = len(truth)
+    b = _ScanBound(truth)
+    return b, (b, {c: np.eye(2)[c] for c in speakers}, np.arange(n), np.arange(n))
+
+
+def test_scan_voice_finds_short_answer_inside_long_run():
+    """상대 말 한가운데의 0.6초 대답: 구간 모델이 못 봐도 창 지문이 다른 화자를 가리키면 그 부분만 바꾼다."""
+    truth = np.zeros(2000, int)
+    truth[1000:1060] = 1
+    b, ctx = _scan_ctx(truth)
+    out, changed = D._scan_voice(np.zeros(2000, int), ctx, 2, 0.5, 0.1, 0.05, 1.0)
+    assert (out[1015:1045] == 1).all()
+    assert (out[:950] == 0).all() and (out[1110:] == 0).all()
+    assert 30 <= changed <= 80
+
+
+def test_scan_voice_ignores_too_short_blip():
+    """0.2초짜리는 0.5초 창의 과반이 못 된다: 바꾸지 않는다."""
+    truth = np.zeros(2000, int)
+    truth[1000:1020] = 1
+    b, ctx = _scan_ctx(truth)
+    out, changed = D._scan_voice(np.zeros(2000, int), ctx, 2, 0.5, 0.1, 0.05, 1.0)
+    assert changed == 0 and (out == 0).all()
+
+
+def test_scan_voice_needs_every_speaker_center():
+    truth = np.zeros(2000, int)
+    truth[1000:1060] = 1
+    b, ctx = _scan_ctx(truth, speakers=(0,))
+    labels = np.zeros(2000, int)
+    out, changed = D._scan_voice(labels, ctx, 2, 0.5, 0.1, 0.05, 1.0)
+    assert changed == 0 and out is labels and b.calls == 0
+
+
+def test_scan_voice_staged_matches_full_with_fewer_windows():
+    """성기게 훑고 어긋난 곳만 촘촘히 재도 결과는 같고, 잰 창 수는 준다."""
+    truth = np.zeros(6000, int)
+    truth[1000:1060] = 1
+    truth[3000:3400] = 1
+    labels = np.zeros(6000, int)
+    labels[3000:3400] = 1
+    labels[5000:5100] = -1  # 화자를 정하지 않은 프레임은 그대로 둔다
+    b1, c1 = _scan_ctx(truth)
+    full, _ = D._scan_voice(labels, c1, 2, 0.5, 0.1, 0.05, 1.0)
+    b2, c2 = _scan_ctx(truth)
+    staged, _ = D._scan_voice(labels, c2, 2, 0.5, 0.1, 0.05, 1.0, (0.15, 0.05))
+    assert np.array_equal(full, staged)
+    assert (staged[5000:5100] == -1).all() and (staged[1015:1045] == 1).all()
+    assert b2.calls < 0.6 * b1.calls
+
+
+def test_scan_voice_short_audio_is_left_alone():
+    b, ctx = _scan_ctx(np.zeros(30, int))
+    out, changed = D._scan_voice(np.zeros(30, int), ctx, 2, 0.5, 0.1, 0.05, 1.0, (0.15, 0.05))
+    assert changed == 0 and b.calls == 0
+

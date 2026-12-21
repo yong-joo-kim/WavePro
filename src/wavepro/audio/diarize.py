@@ -107,6 +107,18 @@ class Params:
     nn_short_verify: bool = True
     nn_short_conf_lo: float = 0.0
     nn_short_margin: float = 0.0
+    # (v0.3.3) 위 단계 뒤에 음성 전체를 nn_scan_win_s 창(nn_scan_hop_s 간격)으로 훑어, 창의 목소리 지문이 가리키는 화자로
+    # 프레임별 화자를 다시 정한다. 지금 결과에 nn_scan_prior(코사인)만큼 점수를 얹고 화자가 바뀔 때 nn_scan_pen을 뺀다.
+    # 구간 모델이 화자 바뀜을 못 본 짧은 대답(상대 말에 붙거나 겹친 "네")을 찾는다.
+    nn_scan: bool = True
+    nn_scan_win_s: float = 0.5
+    nn_scan_hop_s: float = 0.1
+    nn_scan_prior: float = 0.05
+    nn_scan_pen: float = 1.0
+    # 계산을 줄이려고 0.4초 간격으로 먼저 훑고, 양옆 창의 지문이 지금 화자를 이 값 미만으로만 편드는 곳만 0.2초(fine1)·0.1초(fine2)
+    # 간격으로 더 잰다(모두 재는 것의 약 43%, 결과는 같은 수준).
+    nn_scan_fine1: float = 0.15
+    nn_scan_fine2: float = 0.05
     nn_short_s: float = 1.0  # >0이면 기존 방식 결과를 바탕으로, 신경망 방식이 이 길이 이하로 다른 화자로 본 조각만 바꾼다
     nn_prior: float = 0.0  # 조각 안 화자를 전체 화자에 맞출 때 기존 방식 판정에 주는 비중(길게 말한 화자일수록 크게)
     nn_refine: int = 10  # 그 중심을 지문 k-평균으로 다듬는 횟수(0 = 다듬지 않음)
@@ -1059,10 +1071,15 @@ def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     labels, labels2, info = out
     k = res.n_speakers
     if p.nn_short_s > 0:
-        verify = _short_verifier(x, res, emb_path, p.nn_short_margin, stop) if p.nn_short_verify else None
+        ctx = _spk_centers(x, res, emb_path, stop) if p.nn_short_verify or p.nn_scan else None
+        verify = _short_verifier(x, res, emb_path, p.nn_short_margin, stop, ctx) if p.nn_short_verify else None
         labels, labels2, info["nn_changed"] = _fuse_short(res, labels, labels2, p.nn_short_s, conf=info.get("conf"),
                                                           min_conf=p.nn_short_conf, edge=p.nn_short_edge,
                                                           verify=verify, lo_conf=p.nn_short_conf_lo)
+        if p.nn_scan and ctx is not None:
+            labels, info["nn_scanned"] = _scan_voice(labels, ctx, k, p.nn_scan_win_s, p.nn_scan_hop_s, p.nn_scan_prior,
+                                                     p.nn_scan_pen, (p.nn_scan_fine1, p.nn_scan_fine2))
+            labels2[labels2 == labels] = -1
     info.pop("conf", None)
     labels = _drop_short(labels, res.speech, int(p.min_segment_s / HOP_S))
     labels = _absorb_fragments(labels, int(p.min_segment_s / HOP_S))
@@ -1081,9 +1098,9 @@ def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     return Result(build_segments(labels, labels2, len(order)), len(order), res.duration, res.speech, labels, info, labels2)
 
 
-def _short_verifier(x, res, emb_path, margin, stop=None, win=150, max_wins=40):
-    """확신이 낮은 짧은 조각을 목소리 지문으로 확인하는 함수를 만든다. verify(프레임들, 바꿀 화자, 지금 화자) → 바꿔도 되는지.
-    화자 중심은 기존 결과에서 한 화자가 1.5초 이상 이어 말한 곳의 지문 평균이다. 모델이 없거나 중심을 못 잡으면 None."""
+def _spk_centers(x, res, emb_path, stop=None, win=150, max_wins=40):
+    """화자마다 목소리 지문 중심을 잡는다: 기존 결과에서 한 화자가 1.5초 이상 이어 말한 곳의 지문 평균.
+    반환 (파일에 묶인 지문 모델, {화자: 중심}, 프레임 → 음성 프레임 번호, 음성 프레임 번호들). 모델이 없으면 None."""
     from . import nnspk
     nn = nnspk.load(emb_path)
     n = len(res.labels)
@@ -1107,10 +1124,20 @@ def _short_verifier(x, res, emb_path, margin, stop=None, win=150, max_wins=40):
             ws = [ws[i] for i in np.linspace(0, len(ws) - 1, max_wins).astype(int)]
         m = b.embed_windows(None, ws).mean(0)
         cen[c] = m / max(np.linalg.norm(m), 1e-10)
-    if len(cen) < 2:
-        return None
     pos = np.full(n, -1, int)
     pos[sp_idx] = np.arange(len(sp_idx))
+    return b, cen, pos, sp_idx
+
+
+def _short_verifier(x, res, emb_path, margin, stop=None, ctx=None):
+    """확신이 낮은 짧은 조각을 목소리 지문으로 확인하는 함수를 만든다. verify(프레임들, 바꿀 화자, 지금 화자) → 바꿔도 되는지.
+    화자 중심은 _spk_centers(ctx로 받으면 다시 재지 않는다). 모델이 없거나 중심을 못 잡으면 None."""
+    if ctx is None:
+        ctx = _spk_centers(x, res, emb_path, stop)
+    if ctx is None or len(ctx[1]) < 2:
+        return None
+    b, cen, pos, _ = ctx
+    n = len(pos)
 
     def verify(fr, target, cur):
         si = pos[fr[fr < n]]
@@ -1120,6 +1147,67 @@ def _short_verifier(x, res, emb_path, margin, stop=None, win=150, max_wins=40):
         e = b.embed_windows(None, [(int(si.min()), int(si.max()) + 1)])[0]
         return float(e @ cen[target] - e @ cen[cur]) > margin
     return verify
+
+
+def _scan_voice(labels, ctx, k, win_s, hop_s, prior, penalty, fine=(), gap_s=0.2):
+    """음성 전체를 짧은 창(win_s)으로 훑어 창마다 목소리 지문이 어느 화자 중심에 가까운지 재고, 지금 결과(labels)에
+    prior만큼 점수를 얹어 프레임별 화자를 다시 정한다(화자가 바뀔 때 penalty, gap_s 넘는 쉼에서는 벌점 없음).
+    구간 모델이 화자 바뀜을 못 본 대답(상대 말에 붙거나 겹친 짧은 대답)을 지문으로 찾는다. 반환 (주 화자, 바뀐 프레임 수)."""
+    b, cen, pos, sp_idx = ctx
+    if any(c not in cen for c in range(k)):  # 중심을 못 잡은 화자가 있으면 손대지 않는다
+        return labels, 0
+    w, hop = int(round(win_s / HOP_S)), max(1, int(round(hop_s / HOP_S)))
+    ns = len(sp_idx)
+    nw = (ns - w) // hop + 1 if ns >= w else 0
+    if nw < 1:
+        return labels, 0
+    cur = labels[sp_idx]
+    known = cur >= 0
+    C = np.array([cen[c] for c in range(k)]).T
+    S = np.full((nw, k), np.nan)  # (창, 화자) 코사인
+
+    def run(ids):
+        if len(ids):
+            S[ids] = b.embed_windows(None, [(int(j) * hop, int(j) * hop + w) for j in ids]) @ C
+
+    # 성기게 훑고, 양옆 창의 지문이 지금 화자를 fine 미만으로만 편드는(어긋나 보이는) 곳만 촘촘히 잰다. 나머지는 양옆의 평균.
+    wc = cur[np.clip(np.arange(nw) * hop + w // 2, 0, ns - 1)]  # 창 가운데 프레임의 지금 화자
+    step = 2 ** len(fine)
+    run(np.arange(0, nw, step))
+    for tau in fine:
+        step //= 2
+        mid = np.arange(step, nw, 2 * step)
+        lo = mid - step
+        hi = np.minimum(mid + step, nw - 1)
+        hi = np.where(np.isnan(S[hi, 0]), lo, hi)
+
+        def favor(i):  # 창 i의 지문이 지금 화자를 다른 화자보다 얼마나 편드는가
+            s = S[i].copy()
+            own = np.where(wc[i] >= 0, s[np.arange(len(i)), np.maximum(wc[i], 0)], -np.inf)
+            s[np.arange(len(i)), np.maximum(wc[i], 0)] = -np.inf
+            return own - s.max(1)
+        need = np.minimum(favor(lo), favor(hi)) < tau
+        run(mid[need])
+        S[mid[~need]] = (S[lo[~need]] + S[hi[~need]]) / 2
+    em = S[np.clip(np.round((np.arange(ns) - w / 2) / hop).astype(int), 0, nw - 1)]  # 프레임을 가운데에 둔 창의 점수
+    em[np.flatnonzero(known), cur[known]] += prior
+    pen = np.full(ns, float(penalty))
+    pen[1:][np.diff(sp_idx) > int(gap_s / HOP_S)] = 0.0
+    score = np.zeros(k)
+    back = np.zeros((ns, k), np.int8)
+    for t in range(ns):
+        best = int(score.argmax())
+        stay = score >= score[best] - pen[t]
+        back[t] = np.where(stay, np.arange(k), best)
+        score = np.where(stay, score, score[best] - pen[t]) + em[t]
+    path = np.empty(ns, int)
+    c = int(score.argmax())
+    for t in range(ns - 1, -1, -1):
+        path[t] = c
+        c = back[t, c]
+    out = labels.copy()
+    out[sp_idx[known]] = path[known]
+    return out, int((out != labels).sum())
 
 
 def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=False, verify=None, lo_conf=0.0):

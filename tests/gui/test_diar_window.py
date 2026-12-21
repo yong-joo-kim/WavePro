@@ -285,12 +285,41 @@ def test_fr53_options_saved_and_bad_values_default(dw, qtbot, tmp_path):
     """FR-53: 화자 수·음성인식 옵션은 설정에 저장되고, 없거나 잘못된 값은 기본값(자동·켬)으로 읽는다."""
     d = open_diar(dw, qtbot)
     d.cmb_n.setCurrentIndex(d.cmb_n.findData(3))
-    assert config.load()["diar"] == {"n_speakers": 3, "stt": True}
+    assert config.load()["diar"] == {"n_speakers": 3, "stt": True, "overlap": False}
     for bad in ({"n_speakers": 99, "stt": "예"}, {"n_speakers": -1}, {"n_speakers": True, "stt": 1},
                 {"n_speakers": "2"}, "망가짐", None):
-        assert config.diar_options({"diar": bad}) == {"n_speakers": 0, "stt": True}, bad
-    assert config.diar_options({}) == {"n_speakers": 0, "stt": True}
-    assert config.diar_options({"diar": {"n_speakers": 6, "stt": False}}) == {"n_speakers": 6, "stt": False}
+        assert config.diar_options({"diar": bad}) == {"n_speakers": 0, "stt": True, "overlap": False}, bad
+    assert config.diar_options({}) == {"n_speakers": 0, "stt": True, "overlap": False}
+    assert config.diar_options({"diar": {"n_speakers": 6, "stt": False}}) == {"n_speakers": 6, "stt": False, "overlap": False}
+    assert config.diar_options({"diar": {"overlap": True}})["overlap"] is True
+    assert config.diar_options({"diar": {"overlap": "예"}})["overlap"] is False
+
+
+def test_overlap_option_default_off_saved_and_passed(dw, qtbot, monkeypatch):
+    """[겹친 대답도 표시]: 기본 끔, 바꾸면 설정에 저장하고, 분리할 때 화자 분리 설정(nn_overlap)으로 넘긴다. 처리 중에는 못 바꾼다."""
+    d = open_diar(dw, qtbot)
+    assert d.chk_overlap.text() == "겹친 대답도 표시" and not d.chk_overlap.isChecked()
+    assert "두 번" in d.chk_overlap.toolTip()
+    seen = []
+    orig = diar_window.DiarWorker
+
+    def spy(items, folders, stt_cfg, model, params, *a, **k):
+        seen.append(params)
+        return orig(items, folders, stt_cfg, model, params, *a, **k)
+    monkeypatch.setattr(diar_window, "DiarWorker", spy)
+    d.chk_stt.setChecked(False)
+    i = pick(d, qtbot, "통화1.wav")
+    d.btn_run.click()
+    assert not d.chk_overlap.isEnabled()
+    qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
+    assert seen[-1].nn_overlap is False and d.chk_overlap.isEnabled()
+    d.chk_overlap.setChecked(True)
+    assert config.load()["diar"]["overlap"] is True
+    dw.answers["yes_no"] = True   # 이미 처리한 파일: 덮어쓰기 확인
+    pick(d, qtbot, "통화1.wav")
+    d.btn_run.click()
+    qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
+    assert seen[-1].nn_overlap is True
 
 
 def test_fr59_band_click_moves_and_speaker_only_play(dw, qtbot, monkeypatch):

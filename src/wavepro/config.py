@@ -26,7 +26,7 @@ DEFAULT_MERGE = {"make_wav": True, "wav_channels": "mono", "agent_side": "tx"}
 # 음성 변환 옵션 기본값: 변환 후 자동 음성인식 끔 (FR-50)
 DEFAULT_CONVERT = {"auto_stt": False}
 # 화자 분리 옵션 기본값: 화자 수 자동(0), 분리 후 자동 음성인식 켬
-DEFAULT_DIAR = {"n_speakers": 0, "stt": True}
+DEFAULT_DIAR = {"n_speakers": 0, "stt": True, "overlap": False}
 MAX_DIAR_SPEAKERS = 6
 
 DEFAULT = {
@@ -116,13 +116,14 @@ def convert_options(cfg):
 
 
 def diar_options(cfg):
-    """화자 분리 옵션을 정리한 새 dict. 없거나 잘못된 값은 기본값(화자 수 자동·음성인식 켬)."""
+    """화자 분리 옵션을 정리한 새 dict. 없거나 잘못된 값은 기본값(화자 수 자동·음성인식 켬·겹친 대답 표시 끔)."""
     m = cfg.get("diar")
     m = m if isinstance(m, dict) else {}
-    n, stt = m.get("n_speakers"), m.get("stt")
+    n, stt, ov = m.get("n_speakers"), m.get("stt"), m.get("overlap")
     ok_n = isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_DIAR_SPEAKERS
     return {"n_speakers": n if ok_n else DEFAULT_DIAR["n_speakers"],
-            "stt": stt if isinstance(stt, bool) else DEFAULT_DIAR["stt"]}
+            "stt": stt if isinstance(stt, bool) else DEFAULT_DIAR["stt"],
+            "overlap": ov if isinstance(ov, bool) else DEFAULT_DIAR["overlap"]}
 
 
 def merge_options(cfg):

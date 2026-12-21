@@ -306,3 +306,27 @@ def test_scan_voice_short_audio_is_left_alone():
     out, changed = D._scan_voice(np.zeros(30, int), ctx, 2, 0.5, 0.1, 0.05, 1.0, (0.15, 0.05))
     assert changed == 0 and b.calls == 0
 
+
+def test_add_overlap_marks_the_other_speaker_of_the_pair():
+    """구간 모델이 동시 발화로 본 곳: 두 화자 중 최종 주 화자가 아닌 쪽이 두 번째 화자가 된다. 짧은 표시는 버린다."""
+    n = 400
+    labels = np.zeros(n, int)
+    labels[300:330] = 1                      # 지문 훑기로 주 화자가 B로 바뀐 짧은 대답
+    labels[380:] = -1
+    nn1 = np.zeros(n, int)
+    nn2 = np.full(n, -1, int)
+    nn2[100:150] = 1                         # A가 말하는 도중 B가 0.5초 겹침
+    nn2[200:210] = 1                         # 0.1초: 버린다
+    nn2[300:330] = 1                         # 주 화자가 B가 된 곳: 겹친 A가 두 번째 화자
+    nn2[385:400] = 1                         # 음성이 아닌 곳
+    old = np.full(n, -1, int)
+    old[50:60] = 1                           # 이미 있던 표시는 그대로
+    out = D._add_overlap(labels, old, nn1, nn2, 20)
+    assert (out[100:150] == 1).all() and (out[200:210] == -1).all()
+    assert (out[300:330] == 0).all() and (out[385:] == -1).all() and (out[50:60] == 1).all()
+    assert (out[:50] == -1).all() and (out[150:200] == -1).all()
+
+
+def test_overlap_is_off_by_default():
+    assert D.Params().nn_overlap is False
+

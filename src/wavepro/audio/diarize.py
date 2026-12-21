@@ -119,6 +119,13 @@ class Params:
     # 간격으로 더 잰다(모두 재는 것의 약 43%, 결과는 같은 수준).
     nn_scan_fine1: float = 0.15
     nn_scan_fine2: float = 0.05
+    # (v0.3.4) 구간 모델이 두 사람이 함께 말한다고 본 프레임(둘째 화자 발화 비율 > nn_overlap_thr)을 동시 발화로 결과에 싣는다:
+    # 그 프레임의 두 화자 중 주 화자가 아닌 쪽이 '두 번째 화자'가 되어 그 사람의 구간·음성에도 들어간다. 상대 말에 완전히 겹친
+    # 짧은 대답("네")이 결과에서 통째로 빠지던 것을 살린다. nn_overlap_min_s보다 짧은 표시는 버린다.
+    # 겹친 곳이 두 화자 음성에 모두 들어가 대화록에 상대 말 조각이 섞일 수 있어 기본은 끔(화자 분리 창 [겹친 대답도 표시]).
+    nn_overlap: bool = False
+    nn_overlap_thr: float = 0.5
+    nn_overlap_min_s: float = 0.2
     nn_short_s: float = 1.0  # >0이면 기존 방식 결과를 바탕으로, 신경망 방식이 이 길이 이하로 다른 화자로 본 조각만 바꾼다
     nn_prior: float = 0.0  # 조각 안 화자를 전체 화자에 맞출 때 기존 방식 판정에 주는 비중(길게 말한 화자일수록 크게)
     nn_refine: int = 10  # 그 중심을 지문 k-평균으로 다듬는 횟수(0 = 다듬지 않음)
@@ -1064,12 +1071,13 @@ def diarize(samples, rate, params=None, progress=None, stop=None, speech=None):
 def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     out = nndiar.relabel(x, res.speech, res.n_speakers, seg_path, emb_path, p.nn_step_s, constrain=p.nn_constrain,
                          stop=stop, init=res.labels if p.nn_init else None, refine=p.nn_refine,
-                         prior=p.nn_prior)
+                         prior=p.nn_prior, overlap_thr=p.nn_overlap_thr)
     _check(stop)
     if out is None:
         return res
     labels, labels2, info = out
     k = res.n_speakers
+    nn1, nn2 = labels, labels2  # 구간 모델이 본 주 화자·동시 발화의 둘째 화자
     if p.nn_short_s > 0:
         ctx = _spk_centers(x, res, emb_path, stop) if p.nn_short_verify or p.nn_scan else None
         verify = _short_verifier(x, res, emb_path, p.nn_short_margin, stop, ctx) if p.nn_short_verify else None
@@ -1083,6 +1091,8 @@ def _nn_relabel(nndiar, x, res, p, seg_path, emb_path, stop):
     info.pop("conf", None)
     labels = _drop_short(labels, res.speech, int(p.min_segment_s / HOP_S))
     labels = _absorb_fragments(labels, int(p.min_segment_s / HOP_S))
+    if p.nn_overlap:
+        labels2 = _add_overlap(labels, labels2, nn1, nn2, int(round(p.nn_overlap_min_s / HOP_S)))
     order = []
     for v in labels[labels >= 0]:
         if v not in order:
@@ -1208,6 +1218,23 @@ def _scan_voice(labels, ctx, k, win_s, hop_s, prior, penalty, fine=(), gap_s=0.2
     out = labels.copy()
     out[sp_idx[known]] = path[known]
     return out, int((out != labels).sum())
+
+
+def _add_overlap(labels, labels2, nn1, nn2, min_frames):
+    """구간 모델이 동시 발화로 본 프레임(nn2 >= 0)에서, 두 화자(nn1·nn2) 중 최종 주 화자가 아닌 쪽을 두 번째 화자로 싣는다.
+    이미 두 번째 화자가 있는 프레임은 그대로 둔다. 새로 실은 표시 중 min_frames보다 짧은 것은 버린다."""
+    n = min(len(labels), len(nn1))
+    out = labels2.copy()
+    m, a, b = labels[:n], nn1[:n], nn2[:n]
+    other = np.where(m == a, b, np.where(m == b, a, -1))
+    add = (out[:n] < 0) & (b >= 0) & (m >= 0) & (other >= 0)
+    new = np.full(n, -1, int)
+    new[add] = other[add]
+    d = np.flatnonzero(np.diff(new) != 0) + 1
+    for s, e in zip(np.concatenate([[0], d]), np.concatenate([d, [n]])):
+        if new[s] >= 0 and e - s >= min_frames:
+            out[s:e] = new[s]
+    return out
 
 
 def _fuse_short(res, nn, nn2, short_s, gap_s=0.2, conf=None, min_conf=0.0, edge=False, verify=None, lo_conf=0.0):

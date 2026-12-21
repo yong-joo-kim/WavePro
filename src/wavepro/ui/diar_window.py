@@ -204,6 +204,13 @@ class DiarWindow(QDialog):
         self.cmb_n.setToolTip("자동이면 목소리로 1~3명 중에서 정합니다. 4명 이상이거나 화자 수를 알면 지정하는 것이 더 정확합니다")
         self.cmb_n.currentIndexChanged.connect(self._save_opts)
         opt.addWidget(self.cmb_n)
+        opt.addSpacing(8)
+        self.chk_overlap = QCheckBox("겹친 대답도 표시")
+        self.chk_overlap.setChecked(opts["overlap"])
+        self.chk_overlap.setToolTip("켜면 상대방이 말하는 도중에 겹쳐 나온 짧은 대답(\"네\" 등)도 그 화자의 구간·음성에 넣습니다. "
+                                    "겹친 곳은 두 화자 음성에 모두 들어가므로 대화록에 상대방 말 조각이 섞이거나 같은 말이 두 번 나올 수 있습니다")
+        self.chk_overlap.toggled.connect(self._save_opts)
+        opt.addWidget(self.chk_overlap)
         opt.addStretch(1)
         self.lbl_sum = QLabel(objectName="hint")
         opt.addWidget(self.lbl_sum)
@@ -490,7 +497,8 @@ class DiarWindow(QDialog):
         self._update_controls()
 
     def _save_opts(self, *_):
-        self.main.cfg["diar"] = {"n_speakers": int(self.cmb_n.currentData() or 0), "stt": self.chk_stt.isChecked()}
+        self.main.cfg["diar"] = {"n_speakers": int(self.cmb_n.currentData() or 0), "stt": self.chk_stt.isChecked(),
+                                 "overlap": self.chk_overlap.isChecked()}
         if not config.save(self.main.cfg):  # 메인 창 상태줄은 이 모달 창 뒤라 보이지 않는다 (P4 dm-12)
             self.message("설정을 저장하지 못했습니다(쓰기 금지 폴더). 작업은 계속할 수 있습니다.", error=True)
 
@@ -820,7 +828,7 @@ class DiarWindow(QDialog):
         if self.dirty and self.cur in rows:
             self.dirty = False
         n = int(self.cmb_n.currentData() or 0)
-        params = diarize.Params(n_speakers=n, max_speakers=config.MAX_DIAR_SPEAKERS)
+        params = diarize.Params(n_speakers=n, max_speakers=config.MAX_DIAR_SPEAKERS, nn_overlap=self.chk_overlap.isChecked())
         self._launch(DiarWorker([(i, self.files[i]) for i in rows], self.main.folders, got[0], got[1], params,
                                 self.chk_stt.isChecked(), self.decode, self.transcribe, parent=self), rows)
 
@@ -949,7 +957,7 @@ class DiarWindow(QDialog):
         has = 0 <= self.cur < len(self.files)
         self.btn_run.setEnabled(not busy and bool(self.checked_rows()))
         self.btn_stop.setEnabled(busy and not self.worker.cancelled)
-        for b in (self.cmb_n, self.chk_stt, self.btn_all, self.btn_none):
+        for b in (self.cmb_n, self.chk_stt, self.chk_overlap, self.btn_all, self.btn_none):
             b.setEnabled(not busy)
         self.btn_redo.setEnabled(not busy and bool(self.segs) and has)
         self.table.setEnabled(not busy)

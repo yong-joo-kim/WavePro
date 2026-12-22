@@ -20,6 +20,24 @@ RATE = F.STT_RATE
 FORMAT_VERSION = 1
 
 
+SHORT_S = 30.0  # 이보다 짧은 통화는 화자 지문을 잡을 말이 모자라 화자 분리 오류가 늘어난다 (2026-12-22 사용자 요청: 20초 → 측정 뒤 30초, 시험결과 19.2)
+SHORT_WARNING = "30초 미만 짧은 통화는 화자 분리 오류가 늘어납니다. 결과를 확인하세요."
+
+
+def is_short(seconds):
+    """경고할 만큼 짧은 통화인가. 길이를 모르면(None·0) 경고하지 않는다."""
+    return bool(seconds) and 0 < seconds < SHORT_S
+
+
+def wav_seconds(path):
+    """wav 헤더로 본 길이(초). 읽을 수 없으면 None."""
+    try:
+        info = wavio.read_info(path)
+    except (wavio.UnsupportedWav, OSError, EOFError, ValueError):
+        return None
+    return info.frames / info.rate
+
+
 class DiarError(Exception):
     """사용자에게 보일 실패 이유."""
 

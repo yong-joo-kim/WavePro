@@ -322,6 +322,30 @@ def test_overlap_option_default_off_saved_and_passed(dw, qtbot, monkeypatch):
     assert seen[-1].nn_overlap is True
 
 
+def test_short_call_warning(dw, qtbot):
+    """30초 미만 짧은 통화: 목록에 ⚠, 풍선 도움말·파일 줄·끝난 뒤 안내에 경고. 30초 이상은 표시하지 않는다."""
+    from wavepro import diar_job
+    assert diar_job.is_short(12.2) and diar_job.is_short(29.9) and not diar_job.is_short(30.0) and not diar_job.is_short(None) and not diar_job.is_short(0)
+    long_x = np.concatenate([X, X])
+    assert len(X) / RATE < 30 <= len(long_x) / RATE
+    wavio.write(dw.src_dir / "통화9_긴.wav", long_x[:, None], RATE, 2)
+    assert diar_job.wav_seconds(dw.src_dir / "깨짐.wav") is None
+    d = open_diar(dw, qtbot)
+    row = dict(zip([p.name for p in d.files], names(d)))
+    assert row["통화1.wav"] == "○ ⚠ 통화1.wav" and row["통화9_긴.wav"] == "○ 통화9_긴.wav" and row["깨짐.wav"] == "○ 깨짐.wav"
+    i = pick(d, qtbot, "통화1.wav")
+    assert "30초 미만" in d.list.item(i).toolTip() and "⚠" in d.lbl_file.text() and "30초 미만" in d.lbl_file.text()
+    d.chk_stt.setChecked(False)
+    d.btn_run.click()
+    qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
+    assert names(d)[i] == "◐ ⚠ 통화1.wav"
+    assert d.msg.text().startswith("⚠ 30초 미만 짧은 통화 1개") and "저장했습니다" in d.msg.text()
+    j = [p.name for p in d.files].index("통화9_긴.wav")
+    d.list.setCurrentRow(j)
+    qtbot.waitUntil(lambda: d.x is not None and d.lbl_file.text().startswith("통화9_긴.wav") and "읽는 중" not in d.lbl_file.text(), timeout=5000)
+    assert "⚠" not in d.lbl_file.text() and "30초" not in d.list.item(j).toolTip()
+
+
 def test_fr59_band_click_moves_and_speaker_only_play(dw, qtbot, monkeypatch):
     """FR-59: 화자띠를 누르면 그 시각으로 이동하고 그 구간을 고르며, 재생 대상 '화자 X만'은 다른 화자를 무음으로 재생한다."""
     from PySide6.QtCore import QPoint

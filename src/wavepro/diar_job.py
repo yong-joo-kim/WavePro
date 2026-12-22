@@ -24,6 +24,15 @@ SHORT_S = 30.0  # 이보다 짧은 통화는 화자 지문을 잡을 말이 모�
 SHORT_WARNING = "30초 미만 짧은 통화는 화자 분리 오류가 늘어납니다. 결과를 확인하세요."
 
 
+MAX_S = 1800.0  # 30분. 화자 분리 메모리가 음성 길이에 비례한다(1분에 약 0.18 GB: 30분 5.4 GB, 60분 10.5 GB — 시험결과 19.3)
+LONG_WARNING = "30분을 넘는 음성은 화자 분리하지 않습니다. 30분 이하로 나눠 처리하세요."
+
+
+def is_long(seconds):
+    """화자 분리 길이 제한(MAX_S)을 넘는가. 길이를 모르면 넘지 않은 것으로 본다."""
+    return bool(seconds) and seconds > MAX_S
+
+
 def is_short(seconds):
     """경고할 만큼 짧은 통화인가. 길이를 모르면(None·0) 경고하지 않는다."""
     return bool(seconds) and 0 < seconds < SHORT_S
@@ -219,6 +228,9 @@ def run(src, folders, stt_cfg=None, decode=None, transcribe=None, params=None, d
     x = load_audio(src, decode, stop)
     if stop.is_set():
         raise diarize.DiarizeStopped()
+    if is_long(len(x) / RATE):  # 메모리가 모자라 멈추기 전에 이유를 밝혀 거부한다
+        m, s = divmod(int(len(x) / RATE), 60)
+        raise DiarError(f"{LONG_WARNING} (이 파일 {m}분 {s:02d}초, 메모리가 음성 길이에 비례해 듭니다)")
     report(2, 0.0, "화자 분리")
     res = diarize.diarize(x, RATE, params, progress=lambda v, m: report(2, v, m), stop=stop.is_set)
     if res.n_speakers == 0:

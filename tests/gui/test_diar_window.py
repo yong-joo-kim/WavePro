@@ -346,6 +346,23 @@ def test_short_call_warning(dw, qtbot):
     assert "⚠" not in d.lbl_file.text() and "30초" not in d.list.item(j).toolTip()
 
 
+def test_long_file_is_marked_and_refused(dw, qtbot, monkeypatch):
+    """길이 제한(기본 30분)을 넘는 파일: 목록에 ⚠, 분리하면 이유를 밝혀 실패하고 결과 파일을 만들지 않는다."""
+    from wavepro import diar_job
+    assert diar_job.MAX_S == 1800.0 and diar_job.is_long(1800.1) and not diar_job.is_long(1800.0) and not diar_job.is_long(None)
+    monkeypatch.setattr(diar_job, "MAX_S", 10.0)  # 시험 음성(약 18초)이 제한을 넘게
+    d = open_diar(dw, qtbot)
+    i = pick(d, qtbot, "통화1.wav")
+    assert names(d)[i] == "○ ⚠ 통화1.wav" and "30분을 넘는" in d.list.item(i).toolTip() and "30분을 넘는" in d.lbl_file.text()
+    assert names(d)[[p.name for p in d.files].index("a_0001.wav")] == "○ ⚠ a_0001.wav"  # 3초: 짧은 통화 표시는 그대로
+    d.chk_stt.setChecked(False)
+    d.btn_run.click()
+    qtbot.waitUntil(lambda: d.worker is None, timeout=60000)
+    assert d.state[d.files[i]].startswith("fail") and "30분을 넘는" in d.state[d.files[i]]
+    assert names(d)[i].startswith("✕") and "30분을 넘는" in d.msg.text()
+    assert not paths.diar_json_path(dw.folders, "통화1").exists() and not paths.diar_spk_wav_path(dw.folders, "통화1", "A").exists()
+
+
 def test_fr59_band_click_moves_and_speaker_only_play(dw, qtbot, monkeypatch):
     """FR-59: 화자띠를 누르면 그 시각으로 이동하고 그 구간을 고르며, 재생 대상 '화자 X만'은 다른 화자를 무음으로 재생한다."""
     from PySide6.QtCore import QPoint

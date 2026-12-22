@@ -128,6 +128,7 @@ class DiarWindow(QDialog):
         self.files = []                 # 원본 파일 경로 목록 (이름순)
         self.state = {}                 # 경로 → "done" / "split"(인식 없이 분리만) / "" / "busy" / "fail: …"
         self.conflict = {}              # 결과 이름 바탕이 겹쳐 처리하지 않는 파일 → 앞 파일 이름 (P4 dm-7)
+        self.long = set()               # 30분 초과(⚠ 화자 분리하지 않음, diar_job.MAX_S)
         self.short = set()              # 30초 미만 짧은 통화(⚠ 화자 분리 오류가 늘어남, diar_job.SHORT_S)
         self.cur = -1                   # 보이는 파일 번호
         self.x = None                   # 보이는 파일의 8kHz 모노 신호
@@ -401,7 +402,9 @@ class DiarWindow(QDialog):
             else:
                 seen[b] = p
         self.state = {p: self._saved_state(p) for p in self.files}
-        self.short = {p for p in self.files if diar_job.is_short(diar_job.wav_seconds(p))}
+        secs = {p: diar_job.wav_seconds(p) for p in self.files}
+        self.short = {p for p in self.files if diar_job.is_short(secs[p])}
+        self.long = {p for p in self.files if diar_job.is_long(secs[p])}
         self._fill()
         self.prog.setValue(0)
         self.lbl_step.setText("")
@@ -459,11 +462,12 @@ class DiarWindow(QDialog):
         mark, color = {"done": ("✔", C["success-60"]), "split": ("◐", C["info-60"]), "busy": ("●", C["primary-60"]),
                        "queued": ("…", C["gray-70"])}.get(st, ("✕", C["danger-60"]) if st.startswith("fail") else ("○", C["gray-90"]))
         it = self.list.item(i)
-        short = p in self.short  # 짧은 통화: 상태 기호 뒤에 ⚠, 풍선 도움말에 이유
+        note = diar_job.LONG_WARNING if p in self.long else diar_job.SHORT_WARNING if p in self.short else ""
+        short = bool(note)  # 짧은 통화·너무 긴 파일: 상태 기호 뒤에 ⚠, 풍선 도움말에 이유
         it.setText(f"{mark} ⚠ {p.name}" if short else f"{mark} {p.name}")
         tip = {"done": "화자 분리·대화록 완료", "split": "화자 분리 완료 (음성인식 안 함)", "busy": "처리 중",
                "queued": "처리 대기", "": "미처리"}.get(st, st.replace("fail: ", "실패: "))
-        it.setToolTip(f"{p}\n{tip}" + (f"\n⚠ {diar_job.SHORT_WARNING}" if short else ""))
+        it.setToolTip(f"{p}\n{tip}" + (f"\n⚠ {note}" if short else ""))
         it.setForeground(QColor(color))
 
     def _filter(self, text):
@@ -556,7 +560,8 @@ class DiarWindow(QDialog):
         self.x = x
         self.wave.set_audio(x, RATE)
         self._show_bands()
-        warn = f" · ⚠ {diar_job.SHORT_WARNING}" if diar_job.is_short(len(x) / RATE) else ""
+        sec = len(x) / RATE
+        warn = f" · ⚠ {diar_job.LONG_WARNING}" if diar_job.is_long(sec) else f" · ⚠ {diar_job.SHORT_WARNING}" if diar_job.is_short(sec) else ""
         self.lbl_file.setText(f"{p.name} · {clock(len(x) / RATE)}{warn}")
         self.lbl_file.setToolTip(self.lbl_file.text())
         self._update_controls()
